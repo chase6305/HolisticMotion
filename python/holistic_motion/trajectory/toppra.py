@@ -657,7 +657,8 @@ class ToppraTrajectory:
             lengths = np.linalg.norm(delta, axis=1)
         if not np.isfinite(delta).all():
             raise ValueError("waypoint differences must be finite")
-        self._moving_axes = np.any(delta != 0.0, axis=0)
+        moving = np.any(delta != 0.0, axis=0)
+        self._moving_axes = slice(None) if moving.all() else moving
         if not np.isfinite(lengths).all():
             # Squaring large coordinates can overflow a representable norm.
             # Preserve the ordinary path and use scaled norms only when needed.
@@ -787,13 +788,20 @@ class ToppraTrajectory:
         moving = magnitude > 1e-12
         ratios = np.full_like(magnitude, np.inf)
         if self._normalized_acceleration_constraints:
-            np.divide(self.max_velocity, magnitude, out=ratios, where=moving)
+            np.divide(
+                self.max_velocity[self._moving_axes],
+                magnitude,
+                out=ratios,
+                where=moving,
+            )
             ratios /= self._speed_scale
         else:
             np.divide(solver_velocity, magnitude, out=ratios, where=moving)
             overflowed = moving & np.isinf(solver_velocity)
             if np.any(overflowed):
-                physical_limits = np.broadcast_to(self.max_velocity, magnitude.shape)
+                physical_limits = np.broadcast_to(
+                    self.max_velocity[self._moving_axes], magnitude.shape
+                )
                 ratios[overflowed] = _scale_units(
                     physical_limits[overflowed],
                     1.0,
@@ -825,6 +833,14 @@ class ToppraTrajectory:
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        # A stationary axis contributes only 0 <= 1. Omit it before forming
+        # the interval arrays, keeping the full geometry for sampling and
+        # physical verification. Slice a constant derivative before gathering.
+        axes = self._moving_axes
+        rows = slice(1) if self.waypoints.shape[0] == 2 else slice(None)
+        q_s, q_ss = q_s[rows, axes], q_ss[rows, axes]
+        max_velocity = self.max_velocity[axes]
+        max_acceleration = self.max_acceleration[axes]
         ds = np.diff(self._grid)[:, None]
         with np.errstate(over="ignore", invalid="ignore"):
             # A conservative control value can overflow even when the
@@ -841,9 +857,9 @@ class ToppraTrajectory:
             # acceleration limit restores range. Form those ratios first.
             del acceleration_x, acceleration_y, common
             with np.errstate(over="ignore", invalid="ignore"):
-                common = (derivative / self.max_acceleration) / (2.0 * ds[:, None])
-                acceleration_x = second_x / self.max_acceleration - common
-                acceleration_y = second_y / self.max_acceleration + common
+                common = (derivative / max_acceleration) / (2.0 * ds[:, None])
+                acceleration_x = second_x / max_acceleration - common
+                acceleration_y = second_y / max_acceleration + common
             if not (
                 np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
             ):
@@ -851,21 +867,22 @@ class ToppraTrajectory:
                 del common, acceleration_x, acceleration_y
                 return self._range_safe_interval_coefficients(ds)
         del second_x, second_y, common
+        # Keep the original choice of units, including stationary limits.
         unit_scale = max(
             float(np.max(self.max_velocity)),
             float(np.sqrt(np.max(self.max_acceleration))),
         )
         with np.errstate(over="ignore", under="ignore"):
-            velocity_scale = np.max(np.abs(derivative) / self.max_velocity)
+            velocity_scale = np.max(np.abs(derivative) / max_velocity)
             acceleration_scale = np.sqrt(
                 np.maximum(np.abs(acceleration_x), np.abs(acceleration_y))
             )
             if not self._normalized_acceleration_constraints:
-                acceleration_scale = acceleration_scale / np.sqrt(self.max_acceleration)
+                acceleration_scale = acceleration_scale / np.sqrt(max_acceleration)
             acceleration_scale = np.max(acceleration_scale)
         inverse_speed_scale = max(velocity_scale, acceleration_scale)
-        solver_velocity = self.max_velocity
-        solver_acceleration = self.max_acceleration
+        solver_velocity = max_velocity
+        solver_acceleration = max_acceleration
         if (
             unit_scale < 1e-60
             or unit_scale > 1e60
@@ -879,9 +896,9 @@ class ToppraTrajectory:
             if not np.isfinite(self._speed_scale) or self._speed_scale <= 0.0:
                 raise ValueError("path speed scale is not representable")
             with np.errstate(over="ignore", under="ignore"):
-                solver_velocity = self.max_velocity / self._speed_scale
+                solver_velocity = max_velocity / self._speed_scale
                 solver_acceleration = (
-                    self.max_acceleration / self._speed_scale
+                    max_acceleration / self._speed_scale
                 ) / self._speed_scale
             # The selected scale bounds every nonzero geometry coefficient.
             # A normalized limit can underflow only for an inactive axis;
@@ -909,7 +926,7 @@ class ToppraTrajectory:
                         1.0,
                         self._speed_scale,
                         2,
-                        divisors=(self.max_acceleration[overflowed],),
+                        divisors=(max_acceleration[overflowed],),
                     )
 
         # Bound |q_s| at both endpoints and its quadratic extremum. Applying
@@ -917,7 +934,7 @@ class ToppraTrajectory:
         # their linear interpolation. Independent caps avoid artificial stops
         # caused by maximizing x against a coupled velocity constraint on y.
         if self._normalized_acceleration_constraints:
-            normalized_velocity = (derivative / self.max_velocity) * self._speed_scale
+            normalized_velocity = (derivative / max_velocity) * self._speed_scale
         else:
             overflowed = np.isinf(solver_velocity)
             normalized_velocity = derivative / np.where(
@@ -929,7 +946,7 @@ class ToppraTrajectory:
                     1.0,
                     self._speed_scale,
                     1,
-                    divisors=(self.max_velocity[overflowed],),
+                    divisors=(max_velocity[overflowed],),
                 )
         del derivative
         a, b = self._assemble_constraints(
@@ -945,10 +962,14 @@ class ToppraTrajectory:
         # ratio, even when the corresponding physical coefficient overflows.
         grid = self._waypoint_s if self.waypoints.shape[0] == 2 else self._grid
         _, first, second = self._path_model._evaluate(grid)
+        axes = self._moving_axes
+        max_velocity = self.max_velocity[axes]
+        max_acceleration = self.max_acceleration[axes]
         coordinate = self._path_model._coefficient_scale
-        if coordinate is None:
-            coordinate = np.ones(self.dof)
-        derivative, second_x, second_y = self._bernstein_controls(first, second, ds)
+        coordinate = 1.0 if coordinate is None else coordinate[axes]
+        derivative, second_x, second_y = self._bernstein_controls(
+            first[:, axes], second[:, axes], ds
+        )
         with np.errstate(divide="ignore"):
             coordinate_log = np.log2(coordinate)
             derivative_log = np.log2(np.abs(derivative))
@@ -956,9 +977,9 @@ class ToppraTrajectory:
             acceleration_log = (
                 np.logaddexp2(second_log, derivative_log - np.log2(2.0 * ds[:, None]))
                 + coordinate_log
-                - np.log2(self.max_acceleration)
+                - np.log2(max_acceleration)
             )
-            velocity_log = derivative_log + coordinate_log - np.log2(self.max_velocity)
+            velocity_log = derivative_log + coordinate_log - np.log2(max_velocity)
         inverse_log = max(
             float(np.max(velocity_log)), 0.5 * float(np.max(acceleration_log))
         )
@@ -972,7 +993,7 @@ class ToppraTrajectory:
             coordinate,
             self._speed_scale,
             2,
-            divisors=(self.max_acceleration, 2.0 * ds[:, None]),
+            divisors=(max_acceleration, 2.0 * ds[:, None]),
         )
         acceleration_x = (
             _scale_units(
@@ -980,7 +1001,7 @@ class ToppraTrajectory:
                 coordinate,
                 self._speed_scale,
                 2,
-                divisors=(self.max_acceleration,),
+                divisors=(max_acceleration,),
             )
             - common
         )
@@ -990,12 +1011,12 @@ class ToppraTrajectory:
                 coordinate,
                 self._speed_scale,
                 2,
-                divisors=(self.max_acceleration,),
+                divisors=(max_acceleration,),
             )
             + common
         )
         normalized_velocity = _scale_units(
-            derivative, coordinate, self._speed_scale, 1, divisors=(self.max_velocity,)
+            derivative, coordinate, self._speed_scale, 1, divisors=(max_velocity,)
         )
         endpoints = normalized_velocity[[0, -1], [0, -1]]
         inverse = np.max(endpoints**2, axis=1)
@@ -1037,11 +1058,6 @@ class ToppraTrajectory:
         # also avoids overflowing redundant projection and reciprocal caps.
         inverse_cap[inverse_cap < _MIN_INVERSE_CAP] = 0.0
         count = acceleration_x.shape[0]
-        # A joint whose waypoints are all identical contributes only 0 <= 1.
-        # Keep its samples and limits, but omit its redundant symmetric strips.
-        if not self._moving_axes.all():
-            acceleration_x = acceleration_x[..., self._moving_axes]
-            acceleration_y = acceleration_y[..., self._moving_axes]
         # Fill the negative half directly in its final storage. A straight
         # path broadcasts one velocity cap across all interval lengths.
         width = acceleration_x.shape[1] * acceleration_x.shape[2]

@@ -67,3 +67,29 @@ def test_stationary_joint_limits_still_require_positive_finite_values(
     options[argument][1] = invalid
     with pytest.raises(ValueError):
         ToppraTrajectory([[0.0, 0.4], [1.0, 0.4]], **options)
+
+
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("coordinate,limit", [(1.0, 1.0), (1e307, 1e307), (1e307, 1.0)])
+def test_only_moving_joints_enter_interval_controls(
+    monkeypatch, count, coordinate, limit
+):
+    widths = []
+    original = ToppraTrajectory._bernstein_controls
+
+    def observe(trajectory, first, second, ds):
+        widths.append((first.shape[1], second.shape[1]))
+        return original(trajectory, first, second, ds)
+
+    monkeypatch.setattr(ToppraTrajectory, "_bernstein_controls", observe)
+    points = np.full((count, 32), 0.125)
+    points[:, 2] = np.linspace(0.0, 1.0, count)
+    points[:, 19] = -0.25 * points[:, 2]
+    trajectory = ToppraTrajectory(
+        points * coordinate, np.full(32, limit), np.full(32, limit), grid_size=65
+    )
+    assert widths and set(widths) == {(2, 2)}
+    positions, velocities, accelerations = trajectory.sample(trajectory.result.times)
+    np.testing.assert_array_equal(positions[:, 3], 0.125 * coordinate)
+    np.testing.assert_array_equal(velocities[:, 3], 0.0)
+    np.testing.assert_array_equal(accelerations[:, 3], 0.0)
