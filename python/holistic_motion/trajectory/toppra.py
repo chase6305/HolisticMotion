@@ -91,25 +91,109 @@ class _NaturalCubicPath:
         count = h.size + 1
         second = np.zeros((count, slopes.shape[1]), dtype=slopes.dtype)
         if count > 2:
-            # Natural boundaries set the endpoint second derivatives to zero.
-            # The interior system is strictly diagonally dominant and
-            # tridiagonal, so elimination needs O(count * DOF) work and storage.
-            diagonal = 2.0 * (h[:-1] + h[1:])
-            rhs = 6.0 * np.diff(slopes, axis=0)
-            for index in range(1, count - 2):
-                factor = h[index] / diagonal[index - 1]
-                diagonal[index] -= factor * h[index]
-                rhs[index] -= factor * rhs[index - 1]
-            second[-2] = rhs[-1] / diagonal[-1]
-            for index in range(count - 4, -1, -1):
-                second[index + 1] = (
-                    rhs[index] - h[index + 1] * second[index + 2]
-                ) / diagonal[index]
+            # Natural endpoints have zero second derivatives.
+            _NaturalCubicPath._solve_interior(h, slopes, second[1:-1])
         return (
             slopes - h[:, None] * (2.0 * second[:-1] + second[1:]) / 6.0,
             second[:-1] / 2.0,
             np.diff(second, axis=0) / (6.0 * h[:, None]),
         )
+
+    @staticmethod
+    def _solve_interior(h, slopes, interior):
+        """Solve the tridiagonal system for all interior second derivatives."""
+        rows, width = interior.shape
+        diagonal = 2.0 * (h[:-1] + h[1:])
+        edge = h[1:-1]
+        # Batch only long systems with enough rows to offset the extra
+        # memory traffic. Use NumPy row operations for wide rows or when
+        # scalar views cannot preserve the dtype or underflow reporting.
+        use_blocks = rows >= 256 and interior.size >= 4096 and width <= 256
+        if (
+            not (h.dtype == slopes.dtype == np.float64)
+            or not h.flags.aligned
+            or np.geterr()["under"] != "ignore"
+            or (width > 12 and not use_blocks)
+        ):
+            rhs = 6.0 * np.diff(slopes, axis=0)
+            for i, value in enumerate(edge):
+                factor = value / diagonal[i]
+                diagonal[i + 1] -= factor * value
+                rhs[i + 1] -= factor * rhs[i]
+            interior[-1] = rhs[-1] / diagonal[-1]
+            for i in range(rows - 2, -1, -1):
+                interior[i] = (rhs[i] - edge[i] * interior[i + 1]) / diagonal[i]
+            return
+
+        # The interior matrix is strictly diagonally dominant. Factor it
+        # once for all coordinates using scalar operations on float64 views.
+        pivots = memoryview(diagonal)
+        edges = memoryview(edge)
+        multipliers = np.empty_like(edge)
+        factors = memoryview(multipliers)
+        for i, value in enumerate(edges):
+            factor = value / pivots[i]
+            factors[i] = factor
+            pivots[i + 1] -= factor * value
+        np.subtract(slopes[1:], slopes[:-1], out=interior)
+        interior *= 6.0
+        if use_blocks:
+            work = np.empty_like(interior)
+            _NaturalCubicPath._substitute_blocks(interior, work, multipliers)
+            _NaturalCubicPath._substitute_blocks(
+                work[::-1], interior[::-1], edge[::-1], diagonal[::-1]
+            )
+            return
+
+        # For narrow matrices, avoid invoking NumPy twice for every row.
+        for column in interior.T:
+            x = memoryview(column)
+            value = x[0]
+            for i, factor in enumerate(factors, 1):
+                x[i] = value = x[i] - factor * value
+            x[-1] = value = x[-1] / pivots[-1]
+            for i in range(rows - 2, -1, -1):
+                x[i] = value = (x[i] - edges[i] * value) / pivots[i]
+
+    @staticmethod
+    def _substitute_blocks(rhs, result, edge, diagonal=None):
+        """Solve x[i] = (rhs[i] - edge[i-1]*x[i-1]) / diagonal[i].
+
+        Each block depends only on the last row of its predecessor. Predict
+        those rows with independent sweeps and accept each block only if its
+        actual input matches bit for bit, including the sign of zero.
+        """
+        # For uniform grids, the multiplier approaches 2 - sqrt(3). Forty
+        # rows usually erase the effect of a provisional zero input.
+        step = 40
+        tails = result[step - 1 : -1 : step]
+        tails.fill(0.0)
+        for _ in range(2):
+            seeds = tails.copy()
+            result[::step] = rhs[::step]
+            result[step::step] -= edge[step - 1 :: step, None] * seeds
+            if diagonal is not None:
+                result[::step] /= diagonal[::step, None]
+            for offset in range(1, step):
+                rows = slice(offset, None, step)
+                previous = result[offset - 1 : -1 : step]
+                result[rows] = rhs[rows] - edge[offset - 1 :: step, None] * previous
+                if diagonal is not None:
+                    result[rows] /= diagonal[rows, None]
+            if np.array_equal(seeds.view(np.uint64), tails.view(np.uint64)):
+                return
+
+        # A single nonzero row in an otherwise flat stretch can propagate
+        # much further. Check the live tails in order so corrections carry
+        # through as many blocks as necessary.
+        for index, seed in enumerate(seeds, 1):
+            if np.array_equal(seed.view(np.uint64), tails[index - 1].view(np.uint64)):
+                continue
+            first = index * step
+            for i in range(first, min(first + step, len(rhs))):
+                result[i] = rhs[i] - edge[i - 1] * result[i - 1]
+                if diagonal is not None:
+                    result[i] /= diagonal[i]
 
     def evaluate(self, value: np.ndarray, order: int = 0) -> np.ndarray:
         if order not in (0, 1, 2):

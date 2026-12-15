@@ -348,6 +348,11 @@ all strips and reuse a transition only when its input matches exactly.
 The solver recalculates changed inputs and possible stops, then checks all
 interval half-planes across the whole path.
 
+For long paths, NumPy can fit the natural cubic spline by solving groups
+of tridiagonal rows together. It verifies each group's input against the
+preceding group's final row bit for bit. A mismatch triggers a sequential
+solve of that group before the next input is checked.
+
 Joints with identical coordinates at every waypoint still have their
 limits validated and appear in every sample. They contribute no timing
 constraints. When most joints are stationary, NumPy can fit the spline
