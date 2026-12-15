@@ -305,7 +305,8 @@ def test_repeated_stops_and_changing_caps_across_transition_batches():
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("end_x", [0.0, 0.03125])
-def test_long_ramps_correct_changed_active_strips(reverse, end_x):
+@pytest.mark.parametrize("intermediate_caps", [False, True])
+def test_long_ramps_correct_changed_active_strips(reverse, end_x, intermediate_caps):
     # The last strip is tightest at rest. As the squared speed builds,
     # the other strips take over. Remove the last y coefficient periodically
     # to force additional switches, including at the first interval.
@@ -316,6 +317,9 @@ def test_long_ramps_correct_changed_active_strips(reverse, end_x):
     a[::7, -1] = 0.25
     b[::7, -1] = 0.0
     inverse_cap = np.full(len(a), 0.1)
+    if intermediate_caps:
+        # Start a fresh acceleration and braking ramp at each local speed limit.
+        inverse_cap[107::173] = 8.0
     projected = _projection_caps(a, b, inverse_cap)
     args = a, b, inverse_cap, projected, 0.125, end_x
     np.testing.assert_array_equal(

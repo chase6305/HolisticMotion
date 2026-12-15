@@ -510,7 +510,7 @@ def _forward_limits(a, b, x, stop_cap, valid):
 
 
 def _predict_ramp(a, b, caps, start, *, forward):
-    """Predict the squared speeds on a long acceleration or braking ramp.
+    """Predict the squared speeds on long acceleration or braking ramps.
 
     These guesses only select inputs for a batch of full strip evaluations.
     A wrong choice of active strip costs another evaluation, just like
@@ -540,14 +540,29 @@ def _predict_ramp(a, b, caps, start, *, forward):
         np.cumsum(predictions, out=predictions)
         reached = predictions[1:] >= high
         count = int(reached.argmax()) + 1 if reached.any() else len(high)
+        del scale, reached
+
+        # A cap at i limits a later estimate to cap[i] + step_sum[j]
+        # - step_sum[i]. Keep the smallest such offset. Extend the
+        # prediction only if enough later nodes lie below their own caps.
+        passes = 2
+        if len(high) - count >= minimum_steps and count >= minimum_steps // 2:
+            tail = predictions[count:]
+            offsets = high[count - 1 :] - tail
+            best = np.minimum.accumulate(offsets)
+            ramps = np.flatnonzero(best < offsets)
+            if ramps.size >= max(minimum_steps, len(tail) // 12):
+                tail += best
+                count += int(ramps[-1])
+                passes = 3
+            del tail, offsets, best, ramps
         if count < minimum_steps:
             return caps
         predictions[count + 1 :] = high[count:]
-        del scale, reached
 
-        # Select a strip at each estimated input, propagate its scalar
-        # bound and refine once. The forward bound also includes rounding.
-        # Memory views keep this scalar recurrence in Python floats.
+        # Repeating the same strip choices gives the same scalar recurrence
+        # from the fixed block input. Stop refining once the choices agree.
+        # Memory views keep this recurrence in Python floats.
         sign = 1.0 if forward else -1.0
         rounding = float(_TRANSITION_ROUNDOFF)
         values = memoryview(predictions)
@@ -556,13 +571,17 @@ def _predict_ramp(a, b, caps, start, *, forward):
             invalid = divisor <= 0.0 if forward else divisor >= 0.0
             rows = np.arange(block.start, block.stop)
             limits = memoryview(high[block])
-            for _ in range(2):
+            previous = None
+            for _ in range(passes):
                 bounds = left[block] * predictions[block, None]
                 np.subtract(sign, bounds, out=bounds)
                 np.divide(bounds, divisor, out=bounds, where=~invalid)
                 bounds[invalid] = np.inf
                 active = bounds.argmin(axis=1)
                 del bounds
+                if previous is not None and np.array_equal(active, previous):
+                    break
+                previous = active
                 p = memoryview(left[rows, active])
                 q = memoryview(right[rows, active])
                 value = values[block.start]
@@ -575,8 +594,10 @@ def _predict_ramp(a, b, caps, start, *, forward):
                         if forward:
                             rhs += rounding * max(1.0, abs(product))
                         bound = rhs / output_coef
-                        if bound < cap:
-                            cap = max(0.0, bound)
+                        if bound <= 0.0:
+                            cap = 0.0
+                        elif bound < cap:
+                            cap = bound
                     values[i] = value = cap
     return predictions[1:] if forward else predictions[:0:-1]
 
