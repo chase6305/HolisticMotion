@@ -213,6 +213,66 @@ def test_toppra_result_rejects_times_inconsistent_with_motion():
         ToppraResult([0.0, 1.0], [1.0, 1.0], [0.0], [0.0, 2.0], 2.0)
 
 
+@pytest.mark.parametrize(
+    "field, boundary, error",
+    [
+        ("duration", 1.0 + 2e-12, "final time"),
+        ("gridpoints", 1.0 + (1e-12 + 1e-8), "timing"),
+        ("path_accelerations", 0.5 * (1e-10 + 1e-8), "path dynamics"),
+    ],
+)
+def test_toppra_result_preserves_the_interval_tolerances(field, boundary, error):
+    def snapshot(value):
+        values = {
+            "gridpoints": [0.0, 1.0],
+            "path_speeds": [1.0, 1.0],
+            "path_accelerations": [0.0],
+            "times": [0.0, 1.0],
+            "duration": 1.0,
+        }
+        if field == "duration":
+            values[field] = value
+        else:
+            values[field][-1] = value
+        return ToppraResult(**values)
+
+    snapshot(np.nextafter(boundary, 0.0))
+    with pytest.raises(ValueError, match=error):
+        snapshot(np.nextafter(boundary, np.inf))
+
+
+def test_toppra_result_checks_block_boundaries_in_validation_order():
+    count = (1 << 14) + 2
+    grid = np.linspace(0.0, 1.0, count)
+    times = grid.copy()
+    speeds = np.ones(count)
+    acceleration = np.zeros(count - 1)
+    ToppraResult(grid, speeds, acceleration, times, 1.0)
+    times[1] *= 0.5
+    with pytest.raises(ValueError, match="timing"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+    # A later dynamics error still takes precedence over an earlier clock
+    # error. The final interval starts at the previous block's last node.
+    acceleration[-1] = 1.0
+    with pytest.raises(ValueError, match="violates interval path dynamics"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+    acceleration[0] = 1.0
+    speeds[-1] = 1e200
+    with pytest.raises(ValueError, match="path dynamics must be finite"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+
+
+def test_toppra_result_rejects_overflowing_interval_products_without_warnings():
+    largest = np.finfo(float).max
+    with np.errstate(all="raise"):
+        with pytest.raises(ValueError, match="timing"):
+            ToppraResult([0.0, 1.0], [2.0, 2.0], [0.0], [0.0, largest], largest)
+        with pytest.raises(ValueError, match="path dynamics"):
+            ToppraResult([0.0, 1.0], [0.0, 1e154], [-7.5e307], [0.0, 2e-154], 2e-154)
+        with pytest.raises(ValueError, match="finite"):
+            ToppraResult([-largest, largest], [1.0, 1.0], [0.0], [0.0, 1.0], 1.0)
+
+
 def test_numpy_velocity_caps_compare_all_joint_extrema_in_an_interval():
     # The first two quadratics peak in magnitude at u = 1/2. Their
     # absolute extrema are 3 and 1. The third joint is linear. In the

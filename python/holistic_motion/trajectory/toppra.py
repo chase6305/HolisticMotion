@@ -1035,33 +1035,53 @@ class ToppraResult:
         if duration < 0.0:
             raise ValueError("TOPPRA result duration must be finite and non-negative")
         object.__setattr__(self, "duration", duration)
-        grid_intervals = np.diff(self.gridpoints)
-        if np.any(grid_intervals <= 0.0):
+        if (self.gridpoints[1:] <= self.gridpoints[:-1]).any():
             raise ValueError("TOPPRA result gridpoints must increase strictly")
-        if np.any(self.path_speeds < 0.0):
+        if self.path_speeds.min() < 0.0:
             raise ValueError("TOPPRA result path speeds must be non-negative")
-        if abs(self.times[0]) > 1e-12 or np.any(np.diff(self.times) <= 0.0):
+        if abs(self.times[0]) > 1e-12 or (self.times[1:] <= self.times[:-1]).any():
             raise ValueError(
                 "TOPPRA result times must start at zero and increase strictly"
             )
-        if not np.isclose(self.duration, self.times[-1], rtol=1e-12, atol=1e-12):
+        last = float(self.times[-1])
+        if abs(duration - last) > 1e-12 + 1e-12 * abs(last):
             raise ValueError("TOPPRA result duration must match its final time")
+
+        # Keep the same error priority across blocks. Nonfinite dynamics
+        # come first, then inconsistent speeds, then inconsistent times.
+        dynamics_ok = timing_ok = True
         with np.errstate(over="ignore", invalid="ignore"):
-            speed_squared = self.path_speeds**2
-            change = 2.0 * grid_intervals * self.path_accelerations
-        if not np.isfinite(speed_squared).all() or not np.isfinite(change).all():
-            raise ValueError("TOPPRA result path dynamics must be finite")
-        # Near a stop, x[i] and 2*ds*u cancel. Judge the residual against all
-        # participating terms, not just x[i+1], which can be exactly zero.
-        scale = np.maximum(
-            np.maximum(speed_squared[:-1], speed_squared[1:]), np.abs(change)
-        )
-        if np.any(np.abs(np.diff(speed_squared) - change) > 1e-10 + 1e-8 * scale):
+            for rows in _interval_blocks(count - 1, 1):
+                nodes = slice(rows.start, rows.stop + 1)
+                grid = self.gridpoints[nodes]
+                ds = grid[1:] - grid[:-1]
+                speed = self.path_speeds[nodes]
+                x = speed**2
+                change = 2.0 * ds * self.path_accelerations[rows]
+                # Near a stop x[i] and 2*ds*u cancel. Include both terms
+                # as well as x[i+1] when scaling the residual.
+                scale = np.maximum(x[:-1], x[1:])
+                np.maximum(scale, np.abs(change), out=scale)
+                if not isfinite(scale.max()):
+                    raise ValueError("TOPPRA result path dynamics must be finite")
+                residual = x[1:] - x[:-1]
+                residual -= change
+                del x, change
+                if (np.abs(residual) > 1e-10 + 1e-8 * scale).any():
+                    dynamics_ok = False
+                del scale, residual
+
+                times = self.times[nodes]
+                distance = 0.5 * (speed[:-1] + speed[1:]) * (times[1:] - times[:-1])
+                if (
+                    not isfinite(distance.max())
+                    or (np.abs(ds - distance) > 1e-12 + 1e-8 * distance).any()
+                ):
+                    timing_ok = False
+                del distance
+        if not dynamics_ok:
             raise ValueError("TOPPRA result violates interval path dynamics")
-        distances = (
-            0.5 * (self.path_speeds[:-1] + self.path_speeds[1:]) * np.diff(self.times)
-        )
-        if not np.allclose(grid_intervals, distances, rtol=1e-8, atol=1e-12):
+        if not timing_ok:
             raise ValueError("TOPPRA result timing is inconsistent with path speeds")
 
 
