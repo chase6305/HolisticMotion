@@ -38,10 +38,12 @@ so every acceleration constraint bounds the change in squared path speed.
 NumPy retains the tightest bound for each interval. It compares nearly tied
 joints at the interval's actual width to preserve floating-point rounding.
 The velocity cap and cumulative acceleration budgets from both ends determine
-the squared-speed profile.
-It checks feasibility at the boundaries and constraints on every interval
-of the caller's grid. A two-node grid with both endpoints at rest needs
-refinement.
+the squared-speed profile. NumPy checks whether the requested speed change
+is feasible using `(end - start) * (end + start)` before rounding can erase
+the difference between the squared speeds. When subtracting two profile
+values would lose precision, it computes the interval acceleration from
+the distances covered during acceleration and braking. A two-node grid
+with both endpoints at rest needs refinement.
 
 Extreme spatial and time scales use normalized speed variables for
 solving and sampling, then restore the requested physical units. Positive reachable speeds

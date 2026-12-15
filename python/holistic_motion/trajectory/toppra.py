@@ -1652,7 +1652,10 @@ class ToppraTrajectory:
             raise ValueError("boundary path velocity violates joint velocity limits")
         ds = np.diff(self._grid)
         if self.waypoints.shape[0] == 2:
-            x = self._solve_linear(a, b, inverse_cap, start_x, end_x)
+            x, change = self._solve_linear(
+                a, b, inverse_cap, (start_x, end_x), (start_velocity, end_velocity)
+            )
+            del a, b
         else:
             x = _velocity_profile(a, b, inverse_cap, start_x, end_x)
             if x is None:
@@ -1665,19 +1668,21 @@ class ToppraTrajectory:
                         a, b, inverse_cap, projected, start_x, end_x
                     )
                 del projected
-        # Products below the float range cannot restrict a unit strip.
-        with np.errstate(under="ignore"):
-            conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
-        # Only the velocity cap is needed for any physical-unit repair.
-        del a, b
-        # A nearby stationary derivative can hide cancellation even when
-        # the half-plane products themselves stay small.
-        narrow = np.flatnonzero(ds < 1e-7)
-        if narrow.size:
-            conditioned = np.union1d(conditioned, narrow)
-        if conditioned.size:
-            x = self._repair_roundoff_profile(inverse_cap, x, conditioned, derivatives)
-        change = np.diff(x)
+            # Products below the float range cannot restrict a unit strip.
+            with np.errstate(under="ignore"):
+                conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
+            # Only the velocity cap is needed for any physical-unit repair.
+            del a, b
+            # A nearby stationary derivative can hide cancellation even when
+            # the half-plane products themselves stay small.
+            narrow = np.flatnonzero(ds < 1e-7)
+            if narrow.size:
+                conditioned = np.union1d(conditioned, narrow)
+            if conditioned.size:
+                x = self._repair_roundoff_profile(
+                    inverse_cap, x, conditioned, derivatives
+                )
+            change = np.diff(x)
         speeds = np.maximum(x, 0.0, out=x)
         np.sqrt(speeds, out=speeds)
         # A subnormal squared speed can lose significant digits on the
@@ -1741,38 +1746,89 @@ class ToppraTrajectory:
         a: np.ndarray,
         b: np.ndarray,
         inverse_cap: np.ndarray,
-        start_x: float,
-        end_x: float,
-    ) -> np.ndarray:
-        # A two-waypoint natural spline has constant first derivatives and
-        # zero second derivatives. Its acceleration strips bound only the
-        # difference of adjacent squared speeds; prefix/suffix budgets give
-        # the same reachable envelope without quadratic LP elimination.
+        boundary_x: tuple[float, float],
+        boundary: tuple[float, float],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the straight-path envelope and its squared-speed changes."""
         _check_finite_constraints(a, b, inverse_cap)
-        # An increment larger than the velocity cap is redundant. Limit
-        # it before division to avoid overflowing an unrestrictive ratio.
-        coefficient = np.maximum(b[:, 0], inverse_cap[0])
-        change = np.divide(
-            1.0,
-            coefficient,
-            out=np.full_like(coefficient, np.inf),
-            where=coefficient > _MIN_INVERSE_CAP,
-        )
-        cap = 1.0 / inverse_cap[0] if inverse_cap[0] > 0.0 else np.inf
-        if end_x > cap + 1e-10 * max(end_x, cap):
+        start_x, end_x = boundary_x
+        if float(inverse_cap[0]) * float(max(boundary_x)) > 1.0 + 1e-10:
             raise ValueError("boundary path velocity violates joint velocity limits")
-        prefix = np.concatenate(([0.0], np.cumsum(change)))
-        suffix = np.concatenate((np.cumsum(change[::-1])[::-1], [0.0]))
-        upper = np.minimum(cap, end_x + suffix)
-        lower_start = max(0.0, end_x - suffix[0])
-        tolerance = 1e-12 * max(start_x, lower_start, upper[0])
-        if not np.isfinite(upper[0]) or (
-            start_x < lower_start - tolerance or start_x > upper[0] + tolerance
-        ):
+
+        # Each strip bounds |x[i+1] - x[i]| by ds / beta, with a common
+        # beta on the whole line. Form the difference of endpoint speeds
+        # before unit conversion, so adjacent floats remain distinct.
+        unit = float(self._speed_scale)
+        start, end = boundary
+        delta = (end - start) / unit
+        total = start / unit + end / unit
+        beta = float(b[0, 0]) * float(self._grid[1])
+        offset = (beta * delta) * total
+        if abs(offset) > 1.0 + 1e-10:
             raise ValueError("start velocity cannot reach the requested end velocity")
-        x = np.minimum(start_x + prefix, upper)
+        if len(b) == 1:
+            return np.array(boundary_x), np.array([delta * total])
+
+        # Cumulative budgets from both ends give the reachable envelope.
+        cap = 1.0 / inverse_cap[0] if inverse_cap[0] > 0.0 else np.inf
+        increments = np.maximum(b[:, 0], inverse_cap[0])
+        with np.errstate(over="ignore", divide="ignore"):
+            # An unbounded increment imposes no restriction. Intersect
+            # the two ramps with the velocity cap at each interior node.
+            np.reciprocal(increments, out=increments)
+            x = np.empty(len(b) + 1)
+            forward = start_x + np.cumsum(increments[:-1])
+            backward = end_x + np.cumsum(increments[:0:-1])
+            np.minimum(backward, cap, out=backward)
+            np.minimum(forward, backward[::-1], out=x[1:-1])
+            del forward, backward
         x[0], x[-1] = start_x, end_x
-        return x
+        with np.errstate(under="ignore"):
+            conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
+        change = np.subtract(x[1:], x[:-1], out=increments)
+        if conditioned.size and beta > 0.0:
+            change[conditioned] = self._linear_changes(
+                conditioned, beta, offset, float(cap), max(boundary)
+            )
+        return x, change
+
+    def _linear_changes(self, rows, beta, offset, cap, speed):
+        """Integrate each ramp where differencing rounded speeds loses accuracy."""
+        # The rising and falling lines have slopes +/- 1/beta in squared
+        # speed. They cross at (1 + offset)/2 unless the velocity cap
+        # truncates them first. Compute the distance from each endpoint.
+        offset = min(1.0, max(-1.0, offset))
+        unit = float(self._speed_scale)
+        high = (speed / unit) ** 2
+        room = max(0.0, cap - high) * beta
+        # Above this product, even accelerating along the whole path
+        # changes the squared speed by less than 1e-5 of its base.
+        if high * beta > 1e5 and cap <= high * (1.0 + 1e-5):
+            # Even a sub-ulp gap to the velocity cap can change the
+            # entire ramp. Only ratios tied after division can be limiting.
+            from fractions import Fraction
+
+            slopes = np.abs(self._path_model.b[0, self._moving_axes])
+            limits = self.max_velocity[self._moving_axes]
+            with np.errstate(over="ignore", under="ignore"):
+                rates = limits / slopes
+            closest = float(rates.min())
+            tied = rates == closest
+            exact = min(
+                Fraction(float(limit)) / Fraction(float(slope))
+                for limit, slope in zip(limits[tied], slopes[tied])
+            )
+            gap = float((exact - Fraction(speed)) / Fraction(unit))
+            room = max(0.0, gap) * beta * (closest / unit + speed / unit)
+        rise = min(0.5 * (1.0 + offset), room + max(0.0, offset))
+        fall = min(0.5 * (1.0 - offset), room + max(0.0, -offset))
+        left, right = self._grid[rows], self._grid[rows + 1]
+        width = right - left
+        before = np.clip(rise - left, 0.0, width)
+        # Measure a short braking ramp from the end to retain its length.
+        braking = fall - (1.0 - right) if fall <= 0.5 else right - (1.0 - fall)
+        after = np.clip(braking, 0.0, width)
+        return (before - after) / beta
 
     @staticmethod
     def _validate_speed_profile(
@@ -1842,16 +1898,6 @@ class ToppraTrajectory:
         if self._sparse_spline:
             limits = limits[self._moving_axes]
         widths = np.diff(self._grid)
-        if self.waypoints.shape[0] == 2:
-            # All three acceleration controls are q_s * u. The spline
-            # magnitude used in the rounding allowance is |q_s * u| too.
-            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                slope = _scale_units(
-                    q_s[0], 1.0, self._speed_scale, 2, divisors=(limits,)
-                )
-                u = (x[intervals + 1] - x[intervals]) / (2.0 * widths[intervals])
-                bound = np.max(np.abs(slope)) * np.abs(u)
-                return bound + (64.0 * np.finfo(float).eps) * (bound + bound)
         result = np.empty(intervals.size)
         chunk = max(1, (1 << 13) // q_s.shape[1])
         for begin in range(0, intervals.size, chunk):

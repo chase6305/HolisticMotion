@@ -71,11 +71,11 @@ def test_large_equal_endpoint_speeds_keep_a_feasible_constant_profile(accelerati
 
 
 @pytest.mark.parametrize("grid_size", [2, 200])
-def test_unresolvable_endpoint_change_is_rejected_without_changing_requested_speed(
+def test_unreachable_endpoint_change_is_rejected_without_changing_requested_speed(
     grid_size,
 ):
     # Even this one-ulp velocity change exceeds the available acceleration.
-    with pytest.raises(ValueError, match="numerically resolvable"):
+    with pytest.raises(ValueError, match="start velocity cannot reach"):
         ToppraTrajectory(
             [[0.0], [1.0]],
             [20.0],

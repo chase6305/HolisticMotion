@@ -205,6 +205,67 @@ def test_two_node_rest_path_still_requires_refinement():
         ToppraTrajectory([[0.0], [1.0]], [1.0], [2.0], grid_size=2)
 
 
+@pytest.mark.parametrize("grid_size", [2, 17, 200])
+@pytest.mark.parametrize("rate", [1.1, 1.25])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("clock", [1e-90, 1.0, 1e90])
+def test_adjacent_boundary_speeds_preserve_the_required_acceleration(
+    grid_size, rate, reverse, clock
+):
+    start = rate * clock
+    end = np.nextafter(start, np.inf)
+    if reverse:
+        start, end = end, start
+    required = (end - start) * (0.5 * (end + start))
+    options = {
+        "grid_size": grid_size,
+        "start_path_velocity": start,
+        "end_path_velocity": end,
+    }
+    path = ([[0.0], [1.0]], [2.0 * clock])
+    with pytest.raises(ValueError, match="start velocity cannot reach"):
+        ToppraTrajectory(*path, [0.95 * abs(required)], **options)
+    limit = 1.05 * abs(required)
+    trajectory = ToppraTrajectory(*path, [limit], **options)
+    result = trajectory.result
+    np.testing.assert_array_equal(result.path_speeds[[0, -1]], [start, end])
+    # Balance the accelerating and braking distances over a unit path.
+    # The imposed change fixes the switch even if every interior speed
+    # rounds to one of the two endpoint values.
+    switch = 0.5 * (1.0 + required / limit)
+    widths = np.diff(result.gridpoints)
+    rising = np.diff(np.minimum(result.gridpoints, switch))
+    expected = 2.0 * rising / widths - 1.0
+    _, _, acceleration = trajectory.sample(result.times[:-1])
+    for actual in (result.path_accelerations, acceleration[:, 0]):
+        np.testing.assert_allclose(actual / limit, expected, rtol=0.0, atol=2e-13)
+        assert np.dot(actual, widths) / required == pytest.approx(1.0, rel=2e-14)
+
+
+def test_tied_rounded_speed_caps_preserve_short_acceleration_ramps():
+    # Both caps round to 1 + eps. Their exact values are 1 + 4*eps/5
+    # and 1 + 2*eps/3. The second permits a ramp of length 1/6, filling
+    # two thirds of the first and last quarter intervals.
+    eps = np.finfo(float).eps
+    slopes = np.array([5.0, 3.0])
+    velocity = np.nextafter(slopes, np.inf)
+    np.testing.assert_array_equal(velocity / slopes, 1.0 + eps)
+    acceleration = slopes * (4.0 * eps)
+    trajectory = ToppraTrajectory(
+        [np.zeros_like(slopes), slopes],
+        velocity,
+        acceleration,
+        grid_size=5,
+        start_path_velocity=1.0,
+        end_path_velocity=1.0,
+    )
+    _, _, actual = trajectory.sample(trajectory.result.times[:-1])
+    expected = np.array([2.0 / 3.0, 0.0, 0.0, -2.0 / 3.0])
+    np.testing.assert_allclose(
+        actual, expected[:, None] * acceleration, rtol=2e-15, atol=0.0
+    )
+
+
 def test_linear_sampling_assigns_nodes_to_the_right_interval():
     trajectory = ToppraTrajectory([[0.0], [1.0]], [1.0], [2.0], grid_size=65)
     _, _, ddq = trajectory.sample(trajectory.result.times)
