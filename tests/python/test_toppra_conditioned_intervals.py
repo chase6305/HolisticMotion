@@ -186,11 +186,12 @@ def test_acceleration_certificate_accounts_for_stationary_derivative_cancellatio
     index = int(np.flatnonzero(trajectory.result.gridpoints == root - delta)[0])
     x = np.zeros(trajectory.result.gridpoints.size)
     x[index + 1] = 1.0
-    bound = trajectory._acceleration_bounds(x, np.array([index]))[0]
+    path = trajectory._path_model
+    derivatives = path.evaluate_all(trajectory.result.gridpoints)[1:]
+    bound = trajectory._acceleration_bounds(x, np.array([index]), derivatives)[0]
 
     # Derive the quadratic acceleration directly from the original cubic
     # coefficients. Rounded endpoint derivatives lose digits near this root.
-    path = trajectory._path_model
     ld = np.longdouble
     left, right = trajectory.result.gridpoints[index : index + 2].astype(ld)
     segment = int(np.searchsorted(path.grid, float(left), side="right") - 1)

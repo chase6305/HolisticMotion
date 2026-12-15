@@ -731,17 +731,18 @@ class ToppraTrajectory:
             )
         self._grid = grid
         with np.errstate(over="ignore", invalid="ignore"):
-            path, self._q_s, self._q_ss = self._path_model.evaluate_all(grid)
-        if not all(np.isfinite(value).all() for value in (path, self._q_s, self._q_ss)):
+            path, q_s, q_ss = self._path_model.evaluate_all(grid)
+        if not all(np.isfinite(value).all() for value in (path, q_s, q_ss)):
             raise ValueError("physical spline positions and derivatives must be finite")
         # Sampling evaluates the spline directly. Release these grid positions
         # before allocating the timing constraints, retaining only derivatives.
         del path
         self._speed_scale = 1.0
-        self._range_safe_velocity_caps = None
-        self._solver_velocity = self.max_velocity
-        self._solver_acceleration = self.max_acceleration
-        self._result = self._compute(start_path_velocity, end_path_velocity)
+        self._result = self._compute(
+            start_path_velocity, end_path_velocity, (q_s, q_ss)
+        )
+        # Sampling uses the validated grid and evaluates derivatives on demand.
+        self._grid = self._result.gridpoints
         coordinate_scale = self._path_model._coefficient_scale
         if coordinate_scale is not None:
             factors = []
@@ -763,38 +764,40 @@ class ToppraTrajectory:
     def duration(self) -> float:
         return self.result.duration
 
-    def _velocity_caps(self) -> np.ndarray:
-        if self._range_safe_velocity_caps is not None:
-            return self._range_safe_velocity_caps
-        ratios = np.full_like(self._q_s, np.inf)
-        moving = np.abs(self._q_s) > 1e-12
+    def _boundary_velocity_caps(
+        self, q_s: np.ndarray, solver_velocity: np.ndarray
+    ) -> np.ndarray:
+        # Interior speeds are constrained by the interval caps below. Only
+        # the requested endpoint speeds need a separate node check.
+        magnitude = np.abs(q_s[[0, -1]])
+        moving = magnitude > 1e-12
+        ratios = np.full_like(magnitude, np.inf)
         if self._normalized_acceleration_constraints:
-            limits = np.broadcast_to(self.max_velocity, self._q_s.shape)
-            ratios[moving] = (
-                limits[moving] / np.abs(self._q_s[moving])
-            ) / self._speed_scale
+            np.divide(self.max_velocity, magnitude, out=ratios, where=moving)
+            ratios /= self._speed_scale
         else:
-            limits = np.broadcast_to(self._solver_velocity, self._q_s.shape)
-            ratios[moving] = limits[moving] / np.abs(self._q_s[moving])
-            overflowed = moving & np.isinf(limits)
+            np.divide(solver_velocity, magnitude, out=ratios, where=moving)
+            overflowed = moving & np.isinf(solver_velocity)
             if np.any(overflowed):
-                physical_limits = np.broadcast_to(self.max_velocity, self._q_s.shape)
+                physical_limits = np.broadcast_to(self.max_velocity, magnitude.shape)
                 ratios[overflowed] = _scale_units(
                     physical_limits[overflowed],
                     1.0,
                     self._speed_scale,
                     -1,
-                    divisors=(np.abs(self._q_s[overflowed]),),
+                    divisors=(magnitude[overflowed],),
                 )
         # A loose velocity bound may exceed representable squared speeds. Its
-        # infinite cap is valid; the acceleration constraints still limit x.
+        # infinite cap is valid because acceleration constraints still limit x.
         with np.errstate(over="ignore"):
             return np.min(ratios, axis=1) ** 2
 
-    def _interval_coefficients(self) -> tuple[np.ndarray, np.ndarray]:
+    def _interval_coefficients(
+        self, q_s: np.ndarray, q_ss: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         ds = np.diff(self._grid)[:, None]
-        first, last = self._q_s[:-1], self._q_s[1:]
-        second_first, second_last = self._q_ss[:-1], self._q_ss[1:]
+        first, last = q_s[:-1], q_s[1:]
+        second_first, second_last = q_ss[:-1], q_ss[1:]
         # All spline knots are in the grid. On each interval q_s is quadratic
         # with these Bernstein coefficients, and q_ss is linear.
         zero = np.zeros_like(first)
@@ -852,6 +855,8 @@ class ToppraTrajectory:
                 acceleration_scale = acceleration_scale / np.sqrt(self.max_acceleration)
             acceleration_scale = np.max(acceleration_scale)
         inverse_speed_scale = max(velocity_scale, acceleration_scale)
+        solver_velocity = self.max_velocity
+        solver_acceleration = self.max_acceleration
         if (
             unit_scale < 1e-60
             or unit_scale > 1e60
@@ -865,25 +870,23 @@ class ToppraTrajectory:
             if not np.isfinite(self._speed_scale) or self._speed_scale <= 0.0:
                 raise ValueError("path speed scale is not representable")
             with np.errstate(over="ignore", under="ignore"):
-                self._solver_velocity = self.max_velocity / self._speed_scale
-                self._solver_acceleration = (
+                solver_velocity = self.max_velocity / self._speed_scale
+                solver_acceleration = (
                     self.max_acceleration / self._speed_scale
                 ) / self._speed_scale
             # The selected scale bounds every nonzero geometry coefficient.
             # A normalized limit can underflow only for an inactive axis;
             # give its zero numerators a safe denominator.
-            self._solver_velocity = np.where(
-                self._solver_velocity > 0.0, self._solver_velocity, 1.0
-            )
-            self._solver_acceleration = np.where(
-                self._solver_acceleration > 0.0, self._solver_acceleration, 1.0
+            solver_velocity = np.where(solver_velocity > 0.0, solver_velocity, 1.0)
+            solver_acceleration = np.where(
+                solver_acceleration > 0.0, solver_acceleration, 1.0
             )
         if self._normalized_acceleration_constraints:
             acceleration_x = (acceleration_x * self._speed_scale) * self._speed_scale
             acceleration_y = (acceleration_y * self._speed_scale) * self._speed_scale
         else:
-            overflowed = np.isinf(self._solver_acceleration)
-            denominator = np.where(overflowed, 1.0, self._solver_acceleration)
+            overflowed = np.isinf(solver_acceleration)
+            denominator = np.where(overflowed, 1.0, solver_acceleration)
             acceleration_x = acceleration_x / denominator
             acceleration_y = acceleration_y / denominator
             if np.any(overflowed):
@@ -906,9 +909,9 @@ class ToppraTrajectory:
         if self._normalized_acceleration_constraints:
             normalized_velocity = (derivative / self.max_velocity) * self._speed_scale
         else:
-            overflowed = np.isinf(self._solver_velocity)
+            overflowed = np.isinf(solver_velocity)
             normalized_velocity = derivative / np.where(
-                overflowed, 1.0, self._solver_velocity
+                overflowed, 1.0, solver_velocity
             )
             if np.any(overflowed):
                 normalized_velocity[..., overflowed] = _scale_units(
@@ -918,11 +921,14 @@ class ToppraTrajectory:
                     1,
                     divisors=(self.max_velocity[overflowed],),
                 )
-        return self._assemble_constraints(
+        a, b = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
         )
+        return a, b, self._boundary_velocity_caps(q_s, solver_velocity)
 
-    def _range_safe_interval_coefficients(self) -> tuple[np.ndarray, np.ndarray]:
+    def _range_safe_interval_coefficients(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         # Choose a binary speed unit from conservative logarithmic bounds.
         # Form each normalized term with its complete scale/limit/interval
         # ratio, even when the corresponding physical coefficient overflows.
@@ -985,14 +991,15 @@ class ToppraTrajectory:
         normalized_velocity = _scale_units(
             derivative, coordinate, self._speed_scale, 1, divisors=(self.max_velocity,)
         )
-        nodes = np.concatenate((normalized_velocity[:, 0], normalized_velocity[-1:, 2]))
-        inverse = np.max(nodes**2, axis=1)
-        self._range_safe_velocity_caps = np.divide(
+        endpoints = normalized_velocity[[0, -1], [0, 2]]
+        inverse = np.max(endpoints**2, axis=1)
+        caps = np.divide(
             1.0, inverse, out=np.full_like(inverse, np.inf), where=inverse > 0.0
         )
-        return self._assemble_constraints(
+        a, b = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
         )
+        return a, b, caps
 
     def _assemble_constraints(
         self,
@@ -1043,9 +1050,13 @@ class ToppraTrajectory:
         )
         return a, b
 
-    def _compute(self, start_velocity: float, end_velocity: float) -> ToppraResult:
-        a, b = self._interval_coefficients()
-        caps = self._velocity_caps()
+    def _compute(
+        self,
+        start_velocity: float,
+        end_velocity: float,
+        derivatives: tuple[np.ndarray, np.ndarray],
+    ) -> ToppraResult:
+        a, b, caps = self._interval_coefficients(*derivatives)
         with np.errstate(over="ignore"):
             normalized_start = start_velocity / self._speed_scale
             normalized_end = end_velocity / self._speed_scale
@@ -1078,7 +1089,7 @@ class ToppraTrajectory:
         if narrow.size:
             conditioned = np.union1d(conditioned, narrow)
         if conditioned.size:
-            x = self._repair_roundoff_profile(a, b, x, conditioned)
+            x = self._repair_roundoff_profile(a, b, x, conditioned, derivatives)
         # The immutable result owns its arrays; release large solver matrices
         # before constructing that snapshot and its validation scratch.
         del a, b, caps
@@ -1175,8 +1186,14 @@ class ToppraTrajectory:
             result = np.union1d(result, np.concatenate(violated))
         return result
 
-    def _acceleration_bounds(self, x: np.ndarray, intervals: np.ndarray) -> np.ndarray:
+    def _acceleration_bounds(
+        self,
+        x: np.ndarray,
+        intervals: np.ndarray,
+        derivatives: tuple[np.ndarray, np.ndarray],
+    ) -> np.ndarray:
         """Bound physical acceleration without subtracting large LP products."""
+        q_s, q_ss = derivatives
         result = np.empty(intervals.size)
         chunk = max(1, (1 << 13) // self.dof)
         widths = np.diff(self._grid)
@@ -1193,10 +1210,10 @@ class ToppraTrajectory:
                         divisors=(self.max_acceleration,),
                     )
                     for block in (
-                        self._q_s[index],
-                        self._q_s[index + 1],
-                        self._q_ss[index],
-                        self._q_ss[index + 1],
+                        q_s[index],
+                        q_s[index + 1],
+                        q_ss[index],
+                        q_ss[index + 1],
                     )
                 )
                 initial = np.sqrt(x[index])[:, None] ** 2
@@ -1267,15 +1284,23 @@ class ToppraTrajectory:
         return result
 
     def _repair_roundoff_profile(
-        self, a: np.ndarray, b: np.ndarray, x: np.ndarray, conditioned: np.ndarray
+        self,
+        a: np.ndarray,
+        b: np.ndarray,
+        x: np.ndarray,
+        conditioned: np.ndarray,
+        derivatives: tuple[np.ndarray, np.ndarray],
     ) -> np.ndarray:
         """Keep endpoint speeds and certify a conservative timing if needed."""
         tolerance = 1e-8
-        bounds = self._acceleration_bounds(x, conditioned)
+        bounds = self._acceleration_bounds(x, conditioned, derivatives)
         bad = conditioned[~np.isfinite(bounds) | (bounds > 1.0 + tolerance)]
         if bad.size == 0:
             return x
         intervals = np.arange(x.size - 1)
+
+        def profile_bounds(trial):
+            return self._acceleration_bounds(trial, intervals, derivatives)
 
         def acceptable(trial):
             if (
@@ -1292,7 +1317,7 @@ class ToppraTrajectory:
                 velocity = np.maximum(a[:, -2] * trial[:-1], b[:, -1] * trial[1:])
             if not np.isfinite(velocity).all() or np.any(velocity > 1.0 + 1e-10):
                 return False
-            values = self._acceleration_bounds(trial, intervals)
+            values = profile_bounds(trial)
             return np.isfinite(values).all() and np.all(values <= 1.0 + tolerance)
 
         def flatten(indices):
@@ -1320,7 +1345,7 @@ class ToppraTrajectory:
         trial = flatten(bad)
         if acceptable(trial):
             return trial
-        full_bounds = self._acceleration_bounds(x, intervals)
+        full_bounds = profile_bounds(x)
         all_bad = np.flatnonzero(
             ~np.isfinite(full_bounds) | (full_bounds > 1.0 + tolerance)
         )
@@ -1351,7 +1376,7 @@ class ToppraTrajectory:
         # a conservative plateau cannot worsen an existing feasible repair.
         base = x[0] + self._grid * (x[-1] - x[0])
         base[0], base[-1] = x[0], x[-1]
-        base_bound = float(np.max(self._acceleration_bounds(base, intervals)))
+        base_bound = float(np.max(profile_bounds(base)))
 
         def blend(profile, full_bound):
             if not np.isfinite(base_bound) or base_bound >= 1.0:
@@ -1370,9 +1395,7 @@ class ToppraTrajectory:
                 if acceptable(candidate):
                     return candidate
                 if iteration < 3:
-                    bound = float(
-                        np.max(self._acceleration_bounds(candidate, intervals))
-                    )
+                    bound = float(np.max(profile_bounds(candidate)))
                     if np.isfinite(bound):
                         weight *= max(
                             0.0,
@@ -1392,7 +1415,7 @@ class ToppraTrajectory:
             if acceptable(profile):
                 candidate = profile
             else:
-                bound = float(np.max(self._acceleration_bounds(profile, intervals)))
+                bound = float(np.max(profile_bounds(profile)))
                 candidate = blend(profile, bound)
             if candidate is None:
                 continue

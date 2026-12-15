@@ -96,6 +96,39 @@ def test_numpy_grid_positions_are_released_before_constraint_construction(
     np.testing.assert_allclose(sampled, trajectory.waypoints, atol=1e-15)
 
 
+@pytest.mark.parametrize("count", [2, 7])
+@pytest.mark.parametrize("clock", [1.0, 1e-90])
+def test_numpy_sampling_releases_grid_derivatives(monkeypatch, count, clock):
+    derivatives = []
+    grids = []
+    evaluate = _NaturalCubicPath.evaluate_all
+
+    def observe_derivatives(path, grid):
+        values = evaluate(path, grid)
+        grids.append(weakref.ref(grid))
+        derivatives.extend(weakref.ref(value) for value in values[1:])
+        return values
+
+    monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_derivatives)
+    points = np.random.default_rng(259).normal(size=(count, 7))
+    trajectory = ToppraTrajectory(
+        points,
+        np.full(7, clock),
+        np.full(7, 2.0 * clock**2),
+        end_path_velocity=0.001 * clock,
+        grid_size=257,
+    )
+    gc.collect()
+    gc.collect()
+    assert derivatives and all(reference() is None for reference in derivatives)
+    result = trajectory.result
+    assert all(grid() is None or grid() is result.gridpoints for grid in grids)
+    position, velocity, acceleration = trajectory.sample(result.times)
+    np.testing.assert_allclose(position[[0, -1]], points[[0, -1]], atol=1e-12)
+    assert np.max(np.abs(velocity) / clock) <= 1.0 + 1e-9
+    assert np.max(np.abs(acceleration) / clock**2) <= 2.0 + 1e-8
+
+
 @pytest.mark.parametrize("limit_name", ["max_velocity", "max_acceleration"])
 def test_torch_validates_owned_waypoints_after_converting_limits(limit_name):
     torch = pytest.importorskip("torch")
