@@ -110,3 +110,44 @@ def test_unrepresentable_physical_derivatives_raise_validation_without_warning()
         warnings.simplefilter("error", RuntimeWarning)
         with pytest.raises(ValueError, match="physical spline.*derivatives"):
             ToppraTrajectory(points * 1e307, [1e307], [2e307], grid_size=21)
+
+
+@pytest.mark.parametrize("points", [[[0.0], [1.0]], [[0.0], [0.5], [1.0]]])
+@pytest.mark.parametrize("clock", [1e-100, 1.0, 1e100])
+@pytest.mark.parametrize("end_speed", [0.0, 1e-18, 0.01])
+def test_terminal_queries_use_the_boundary_speed_and_last_acceleration(
+    points, clock, end_speed
+):
+    trajectory = ToppraTrajectory(
+        points,
+        [clock],
+        [2.0 * clock**2],
+        grid_size=200,
+        end_path_velocity=end_speed * clock,
+    )
+    # The actual end speed can be much smaller than the rounding error of
+    # integrating the final deceleration over two subtracted timestamps.
+    duration = trajectory.duration
+    query = np.array([duration, 0.0, 2.0 * duration, duration])[::-1]
+    _, velocity, acceleration = trajectory.sample(query)
+    terminal = query >= duration
+    np.testing.assert_allclose(
+        velocity[terminal, 0], end_speed * clock, rtol=1e-14, atol=0.0
+    )
+    np.testing.assert_allclose(
+        acceleration[terminal, 0],
+        trajectory.result.path_accelerations[-1],
+        rtol=1e-14,
+        atol=0.0,
+    )
+
+
+@pytest.mark.parametrize("points", [[[1e16], [1.0]], [[1e16], [5e15], [1.0]]])
+def test_terminal_position_preserves_a_small_final_waypoint(points):
+    # Reconstructing the endpoint as the previous waypoint plus the rounded
+    # difference loses the entire final coordinate.
+    trajectory = ToppraTrajectory(points, [1e16], [2e16])
+    _, positions, _, _ = trajectory.sample_uniform(65)
+    np.testing.assert_array_equal(positions[-1], points[-1])
+    clamped, *_ = trajectory.sample([2.0 * trajectory.duration])
+    np.testing.assert_array_equal(clamped[-1], points[-1])

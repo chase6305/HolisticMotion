@@ -1061,12 +1061,16 @@ class ToppraTrajectory:
         derivatives: tuple[np.ndarray, np.ndarray],
     ) -> ToppraResult:
         a, b, caps = self._interval_coefficients(*derivatives)
-        with np.errstate(over="ignore"):
+        with np.errstate(over="ignore", under="ignore"):
             normalized_start = start_velocity / self._speed_scale
             normalized_end = end_velocity / self._speed_scale
-        if normalized_start > _MAX_PATH_SPEED or normalized_end > _MAX_PATH_SPEED:
+            if normalized_start > _MAX_PATH_SPEED or normalized_end > _MAX_PATH_SPEED:
+                raise ValueError("boundary path velocity is not representable")
+            start_x, end_x = normalized_start**2, normalized_end**2
+        if (start_velocity > 0.0 and start_x == 0.0) or (
+            end_velocity > 0.0 and end_x == 0.0
+        ):
             raise ValueError("boundary path velocity is not representable")
-        start_x, end_x = normalized_start**2, normalized_end**2
         if start_x > caps[0] + 1e-10 * max(start_x, caps[0]) or end_x > caps[
             -1
         ] + 1e-10 * max(end_x, caps[-1]):
@@ -1091,6 +1095,9 @@ class ToppraTrajectory:
         del a, b, caps
         u = np.diff(x) / (2.0 * ds)
         speeds = np.sqrt(np.maximum(x, 0.0))
+        # A subnormal squared speed can lose significant digits on the
+        # round trip through x. Both boundaries are prescribed exactly.
+        speeds[0], speeds[-1] = normalized_start, normalized_end
         denominators = speeds[:-1] + speeds[1:]
         if np.any(denominators <= 0.0):
             raise ValueError(
@@ -1497,23 +1504,29 @@ class ToppraTrajectory:
         query = real_array(times, name="sample times").reshape(-1)
         if not np.isfinite(query).all():
             raise ValueError("sample times must be finite")
-        clipped = np.clip(query, 0.0, self.duration)
-        segment = np.minimum(
-            np.searchsorted(self.result.times, clipped, side="right") - 1,
-            len(self.result.path_accelerations) - 1,
-        )
-        segment = np.maximum(segment, 0)
-        accel = self.result.path_accelerations[segment]
-        elapsed = clipped - self.result.times[segment]
-        initial_speed = self.result.path_speeds[segment]
+        elapsed = np.clip(query, 0.0, self.duration)
+        # Use the prescribed speed at the terminal node. Reintegrating the
+        # last interval can lose a small end speed to cancellation. Only
+        # acceleration needs to fall back to the preceding interval.
+        node = np.searchsorted(self.result.times, elapsed, side="right") - 1
+        segment = np.minimum(node, len(self.result.path_accelerations) - 1)
+        elapsed -= self.result.times[node]
         if self._speed_scale != 1.0:
             elapsed *= self._speed_scale
+            speed = self._normalized_speeds[node]
             accel = self._normalized_u[segment]
-            initial_speed = self._normalized_speeds[segment]
-        s = self._grid[segment] + initial_speed * elapsed + 0.5 * accel * elapsed**2
-        s = np.clip(s, self._grid[segment], self._grid[segment + 1])
-        speed = np.maximum(0.0, initial_speed + accel * elapsed)
+        else:
+            speed = self.result.path_speeds[node]
+            accel = self.result.path_accelerations[segment]
+        start = self._grid[node]
+        s = start + speed * elapsed + 0.5 * accel * elapsed**2
+        np.clip(s, start, self._grid[segment + 1], out=s)
+        speed += accel * elapsed
+        np.maximum(0.0, speed, out=speed)
         q, q_s, q_ss = self._path_model._evaluate(s)
+        # Adding a rounded spline difference to a large offset can erase
+        # the final coordinate even at the exact endpoint.
+        q[node == self._grid.size - 1] = self.waypoints[-1]
         coordinate_scale = self._path_model._coefficient_scale
         if coordinate_scale is not None:
             # Each derivative buffer is owned by this query. Restore the

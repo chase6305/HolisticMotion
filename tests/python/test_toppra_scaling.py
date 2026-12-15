@@ -371,3 +371,46 @@ def test_combined_space_and_time_units_normalize_geometry_to_limit_ratios(end_ve
                 rtol=1e-9,
                 atol=1e-10,
             )
+
+
+@pytest.mark.parametrize("boundary", ["start_path_velocity", "end_path_velocity"])
+@pytest.mark.parametrize("points", [[[0.0], [1.0]], [[0.0], [0.5], [1.0]]])
+def test_nonzero_boundary_cannot_silently_underflow_to_rest(points, boundary):
+    with (
+        np.errstate(all="raise"),
+        pytest.raises(ValueError, match="boundary path velocity is not representable"),
+    ):
+        ToppraTrajectory(points, [1.0], [2.0], **{boundary: 1e-200})
+
+
+@pytest.mark.parametrize("points", [[[0.0], [1.0]], [[0.0], [0.5], [1.0]]])
+def test_subnormal_squared_boundary_keeps_the_requested_speed(points):
+    speed = 1e-161
+    trajectory = ToppraTrajectory(
+        points,
+        [1.0],
+        [2.0],
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    np.testing.assert_array_equal(trajectory.result.path_speeds[[0, -1]], speed)
+    _, velocity, _ = trajectory.sample([0.0, trajectory.duration])
+    np.testing.assert_array_equal(velocity[:, 0], speed)
+
+
+def test_boundary_representability_is_checked_in_solver_units():
+    # The raw square underflows, but the normalized square is representable.
+    speed = 1e-200
+    trajectory = ToppraTrajectory(
+        [[0.0], [1.0]],
+        [1e-100],
+        [2e-200],
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    _, velocity, _ = trajectory.sample([0.0, trajectory.duration])
+    np.testing.assert_allclose(velocity, speed, atol=0.0, rtol=1e-14)
+
+    # Conversely the raw square may be normal and the normalized one zero.
+    with pytest.raises(ValueError, match="boundary path velocity is not representable"):
+        ToppraTrajectory([[0.0], [1.0]], [1e100], [2e200], end_path_velocity=1e-130)
