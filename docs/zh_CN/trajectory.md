@@ -338,7 +338,8 @@ git show 9105c48:python/holistic_motion/trajectory/toppra.py > /tmp/toppra-old.p
 python benchmarks/compare_toppra.py --baseline /tmp/toppra-old.py --rounds 30
 ```
 
-基准先核对计时和采样结果一致，再交替测量新旧实现，输出原始耗时和中位数。
+基准要求两个版本的网格完全一致。确认计时和采样结果均为有限值且差异在容差内后，
+再交替测量新旧实现，输出原始耗时和中位数。
 覆盖 1、7、32 自由度、三种网格大小以及零/非零终点速度。使用
 `--waypoint-counts 2 12` 可同时比较直线路径和默认的十二路点负载。
 使用 `--dofs 32 64 --active-dof-counts 7` 可测量七个关节运动、其余关节固定的路径。
@@ -346,7 +347,8 @@ python benchmarks/compare_toppra.py --baseline /tmp/toppra-old.py --rounds 30
 对照采样采用非对称内部时间比例来避开加速度跳变，端点与区间归属由回归单独检查。
 此基准只需 NumPy。
 
-用 `--grid-sizes 200 1024` 指定输入网格大小，报告也会列出合并样条节点后的实际大小。
+用 `--grid-sizes 200 1024` 指定输入网格大小。基准包含起终点均静止的工况，
+两路点路径至少需要三个网格节点。报告也会列出合并样条节点后的实际大小。
 加入 `--sample-count 4096` 可对已构造的轨迹单独测量采样耗时。
 启用 `--memory` 后，每项操作会在计时循环外再运行三次。`traced_bytes` 字段报告
 `tracemalloc` 跟踪到的峰值分配量和结果存活时的保留量，均取三次测量的中位数。

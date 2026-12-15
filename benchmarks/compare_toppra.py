@@ -97,6 +97,12 @@ def _measure(operations, rounds, memory):
     return metrics
 
 
+def _check_close(before, after, *, atol):
+    if not (np.isfinite(before).all() and np.isfinite(after).all()):
+        raise AssertionError("Cannot benchmark nonfinite timing or motion values")
+    np.testing.assert_allclose(before, after, rtol=1e-9, atol=atol)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
@@ -131,6 +137,11 @@ def main() -> None:
         parser.error("--sample-count must be positive")
     if any(count < 2 for count in args.waypoint_counts):
         parser.error("--waypoint-counts must be at least two")
+    if 2 in args.waypoint_counts and 2 in args.grid_sizes:
+        parser.error(
+            "two-waypoint paths need at least three grid points for the "
+            "rest-to-rest case. Use --grid-sizes 3 or larger"
+        )
     if any(dof < 1 for dof in args.dofs):
         parser.error("--dofs must be positive")
     if args.active_dof_counts is not None and any(
@@ -177,18 +188,10 @@ def main() -> None:
                 trajectories = [construct() for construct in constructors]
                 # Fixed caller grids separate solver performance from changes
                 # in the default discretization. Check actual grids as well.
-                for name in (
-                    "gridpoints",
-                    "path_speeds",
-                    "path_accelerations",
-                    "times",
-                ):
-                    np.testing.assert_allclose(
-                        getattr(trajectories[0].result, name),
-                        getattr(trajectories[1].result, name),
-                        rtol=1e-9,
-                        atol=1e-10,
-                    )
+                left, right = (item.result for item in trajectories)
+                np.testing.assert_array_equal(left.gridpoints, right.gridpoints)
+                for name in ("path_speeds", "path_accelerations", "times"):
+                    _check_close(getattr(left, name), getattr(right, name), atol=1e-10)
                 # Avoid exact acceleration jumps in cross-solver samples.
                 fractions = np.linspace(0.0037, 0.9961, args.sample_count or 501)
                 samplers = [
@@ -196,7 +199,7 @@ def main() -> None:
                     for item in trajectories
                 ]
                 for before, after in zip(samplers[0](), samplers[1]()):
-                    np.testing.assert_allclose(before, after, rtol=1e-9, atol=1e-9)
+                    _check_close(before, after, atol=1e-9)
                 del before, after
 
                 row = {

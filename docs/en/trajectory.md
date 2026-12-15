@@ -441,8 +441,9 @@ git show 9105c48:python/holistic_motion/trajectory/toppra.py > /tmp/toppra-old.p
 python benchmarks/compare_toppra.py --baseline /tmp/toppra-old.py --rounds 30
 ```
 
-The benchmark checks timing and sampled-motion equivalence before alternating
-baseline/candidate measurements. It prints raw timings and medians for 1, 7,
+The benchmark requires identical grids and checks that timing and sampled
+motion are finite and agree within tolerance. It then alternates the two
+versions and prints raw timings and medians for 1, 7,
 and 32 joints, three grid sizes, and zero/nonzero terminal speeds. Use
 `--waypoint-counts 2 12` to compare straight paths alongside the default
 twelve-waypoint workload. Use `--dofs 32 64 --active-dof-counts 7` to measure
@@ -452,8 +453,10 @@ Comparison queries use asymmetric interior time fractions to avoid acceleration
 jumps. Regression tests check endpoints and interval ownership separately.
 The benchmark needs only NumPy.
 
-Use `--grid-sizes 200 1024` to select the caller's grid sizes. The report also
-includes the actual sizes after merging spline knots. Add `--sample-count 4096`
+Use `--grid-sizes 200 1024` to select the caller's grid sizes. The benchmark
+includes a rest-to-rest case, so two-waypoint paths require at least three
+grid points. The report includes the actual sizes after merging spline knots.
+Add `--sample-count 4096`
 to time sampling on already constructed trajectories. With `--memory`, each
 operation runs three more times outside the timing loop. The `traced_bytes`
 field reports median peak and retained allocations measured by `tracemalloc`
