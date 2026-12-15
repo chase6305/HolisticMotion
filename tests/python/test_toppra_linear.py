@@ -6,7 +6,7 @@ from holistic_motion.trajectory import ToppraTrajectory
 
 
 @pytest.mark.parametrize("coordinate,limit", [(1.0, 1.0), (1e307, 1e307), (1e307, 1.0)])
-def test_straight_path_uses_one_acceleration_strip_per_moving_joint(
+def test_straight_path_keeps_one_acceleration_strip_per_interval(
     monkeypatch, coordinate, limit
 ):
     # Cover ordinary, acceleration-normalized and exponent-scaled controls.
@@ -29,9 +29,57 @@ def test_straight_path_uses_one_acceleration_strip_per_moving_joint(
         np.full(3, limit),
         gridpoints=grid,
     )
-    shape = (len(grid) - 1, 2 * 2 + 2)
+    # Two opposite acceleration bounds and two independent velocity caps.
+    shape = (len(grid) - 1, 4)
     assert matrices == [(shape, shape)]
     np.testing.assert_array_equal(trajectory.result.gridpoints, grid)
+
+
+def test_straight_path_resolves_tied_acceleration_limits_at_each_interval():
+    # Both joints have the same acceleration-to-slope ratio. The final
+    # interval is one ulp wider, reversing the largest rounded coefficient.
+    slope = np.array([0.1, -0.3])
+    limits = 2.0 * np.abs(slope)
+    grid = np.linspace(0.0, 1.0, 4)
+    twice_ds = 2.0 * np.diff(grid)
+    coefficients = (np.abs(slope) / twice_ds[:, None]) / limits
+    assert coefficients[0, 0] > coefficients[0, 1]
+    assert coefficients[-1, 1] > coefficients[-1, 0]
+    x = np.array([0.0, 1.0 / coefficients[0, 0], 1.0 / coefficients[-1, 1], 0.0])
+    trajectory = ToppraTrajectory(
+        [np.zeros(2), slope], [1.0, 1.0], limits, gridpoints=grid
+    )
+    np.testing.assert_array_equal(
+        trajectory.result.path_accelerations, np.diff(x) / twice_ds
+    )
+
+
+@pytest.mark.parametrize(
+    "coordinate, acceleration", [(1.0, 1.0), (1e200, 1.0), (1e307, 0.1)]
+)
+def test_wide_straight_path_retains_all_nearly_tied_limits(coordinate, acceleration):
+    # Increasing slopes and limits leave no dominated axes. Exercise more
+    # than one block with a partial final block and a different velocity cap.
+    slopes = np.linspace(0.1, 0.8, 129)
+    slope = slopes * coordinate
+    limits = (slopes * acceleration) * np.linspace(1.0, 0.999, slopes.size)
+    velocity = 1.0 + slopes
+    velocity[1] = 0.05
+    grid = np.linspace(0.0, 1.0, 257)
+    full = ToppraTrajectory(
+        [np.zeros_like(slope), slope], velocity, limits, gridpoints=grid
+    )
+    # Only the second velocity bound and the last acceleration bound can
+    # affect the real-valued envelope.
+    keep = [1, -1]
+    reduced = ToppraTrajectory(
+        [np.zeros(2), slope[keep]], velocity[keep], limits[keep], gridpoints=grid
+    )
+    np.testing.assert_array_equal(full.result.path_speeds, reduced.result.path_speeds)
+    np.testing.assert_array_equal(full.result.times, reduced.result.times)
+    np.testing.assert_array_equal(
+        full.result.path_accelerations, reduced.result.path_accelerations
+    )
 
 
 @pytest.mark.parametrize("dof", [1, 7, 32])

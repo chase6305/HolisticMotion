@@ -936,6 +936,59 @@ class ToppraTrajectory:
         second_y = np.stack((zero, 0.5 * second_first, second_last), axis=1)
         return derivative, second_x, second_y
 
+    def _linear_strip(self, derivative, twice_ds, limits, *, coordinate_scale=None):
+        """Return the tightest coefficient of |x - y| on each affine interval.
+
+        Limits are in solver units unless a coordinate scale is supplied.
+        In that case combine all physical units before restoring the exponent.
+        """
+
+        slopes = np.abs(derivative.ravel())
+        overflowed = np.isinf(limits)
+        restore = overflowed.any()
+        if coordinate_scale is None and not restore and slopes.size > 1:
+            # Both divisions are monotone, including in rounded arithmetic.
+            # In increasing limit order only a new maximum slope can bind.
+            order = np.lexsort((-slopes, limits))
+            peaks = np.maximum.accumulate(slopes[order])
+            keep = np.empty_like(peaks, dtype=bool)
+            keep[0] = True
+            keep[1:] = peaks[1:] > peaks[:-1]
+            slopes, limits = peaks[keep], limits[order[keep]]
+
+        # Keep the original division order for nearly tied joint limits.
+        # Different intervals can select different joints after rounding.
+        if coordinate_scale is None and not restore and slopes.size == 1:
+            return (slopes / twice_ds) / limits
+        if restore:
+            physical = self.max_acceleration[self._moving_axes][overflowed]
+            limits = np.where(overflowed, 1.0, limits)
+        result = np.empty_like(twice_ds)
+        chunk = max(1, (1 << 14) // slopes.size)
+        for start in range(0, len(twice_ds), chunk):
+            rows = slice(start, start + chunk)
+            if coordinate_scale is not None:
+                coefficients = _scale_units(
+                    slopes,
+                    coordinate_scale,
+                    self._speed_scale,
+                    2,
+                    divisors=(limits, twice_ds[rows]),
+                )
+            else:
+                coefficients = slopes / twice_ds[rows]
+                coefficients /= limits
+                if restore:
+                    coefficients[..., overflowed] = _scale_units(
+                        coefficients[..., overflowed],
+                        1.0,
+                        self._speed_scale,
+                        2,
+                        divisors=(physical,),
+                    )
+            np.max(coefficients, axis=-1, keepdims=True, out=result[rows])
+        return result
+
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -943,7 +996,8 @@ class ToppraTrajectory:
         # the interval arrays, keeping the full geometry for sampling and
         # physical verification. Slice a constant derivative before gathering.
         axes = self._moving_axes
-        rows = slice(1) if self.waypoints.shape[0] == 2 else slice(None)
+        linear = self.waypoints.shape[0] == 2
+        rows = slice(1) if linear else slice(None)
         q_s, q_ss = q_s[rows, axes], q_ss[rows, axes]
         max_velocity = self.max_velocity[axes]
         max_acceleration = self.max_acceleration[axes]
@@ -952,7 +1006,11 @@ class ToppraTrajectory:
             # A conservative control value can overflow even when the
             # physical derivative stays finite. Keep the range-safe fallback.
             derivative, second_x, second_y = self._bernstein_controls(q_s, q_ss, ds)
-            common = derivative / (2.0 * ds[:, None])
+            # On a line the smallest interval gives the largest coefficient
+            # on every axis. It suffices for detecting overflow and choosing
+            # the speed unit. Form the actual strips after normalization.
+            twice_ds = 2.0 * ds[:, None]
+            common = derivative / (twice_ds.min() if linear else twice_ds)
             acceleration_x = second_x - common
             acceleration_y = second_y + common
         self._normalized_acceleration_constraints = not (
@@ -963,9 +1021,15 @@ class ToppraTrajectory:
             # acceleration limit restores range. Form those ratios first.
             del acceleration_x, acceleration_y, common
             with np.errstate(over="ignore", invalid="ignore"):
-                common = (derivative / max_acceleration) / (2.0 * ds[:, None])
-                acceleration_x = second_x / max_acceleration - common
-                acceleration_y = second_y / max_acceleration + common
+                common = derivative / max_acceleration
+                if linear:
+                    # Division by the positive width preserves order.
+                    acceleration_x = np.max(np.abs(common)) / twice_ds
+                    acceleration_y = -acceleration_x
+                else:
+                    common = common / twice_ds
+                    acceleration_x = second_x / max_acceleration - common
+                    acceleration_y = second_y / max_acceleration + common
             if not (
                 np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
             ):
@@ -1013,7 +1077,12 @@ class ToppraTrajectory:
             solver_acceleration = np.where(
                 solver_acceleration > 0.0, solver_acceleration, 1.0
             )
-        if self._normalized_acceleration_constraints:
+        if linear and not self._normalized_acceleration_constraints:
+            acceleration_x = self._linear_strip(
+                derivative, twice_ds, solver_acceleration
+            )
+            acceleration_y = -acceleration_x
+        elif self._normalized_acceleration_constraints:
             for block in (acceleration_x, acceleration_y):
                 block *= self._speed_scale
                 block *= self._speed_scale
@@ -1066,7 +1135,8 @@ class ToppraTrajectory:
         # Choose a binary speed unit from conservative logarithmic bounds.
         # Form each normalized term with its complete scale/limit/interval
         # ratio, even when the corresponding physical coefficient overflows.
-        grid = self._waypoint_s if self.waypoints.shape[0] == 2 else self._grid
+        linear = self.waypoints.shape[0] == 2
+        grid = self._waypoint_s if linear else self._grid
         _, first, second = self._path_model._evaluate(grid)
         axes = self._moving_axes
         max_velocity = self.max_velocity[axes]
@@ -1076,12 +1146,16 @@ class ToppraTrajectory:
         derivative, second_x, second_y = self._bernstein_controls(
             first[:, axes], second[:, axes], ds
         )
+        twice_ds = 2.0 * ds[:, None]
         with np.errstate(divide="ignore"):
             coordinate_log = np.log2(coordinate)
             derivative_log = np.log2(np.abs(derivative))
             second_log = np.log2(np.maximum(np.abs(second_x), np.abs(second_y)))
             acceleration_log = (
-                np.logaddexp2(second_log, derivative_log - np.log2(2.0 * ds[:, None]))
+                np.logaddexp2(
+                    second_log,
+                    derivative_log - np.log2(twice_ds.min() if linear else twice_ds),
+                )
                 + coordinate_log
                 - np.log2(max_acceleration)
             )
@@ -1094,33 +1168,39 @@ class ToppraTrajectory:
             raise ValueError("path speed scale is not representable")
         self._speed_scale = float(np.ldexp(1.0, exponent))
         self._normalized_acceleration_constraints = True
-        common = _scale_units(
-            derivative,
-            coordinate,
-            self._speed_scale,
-            2,
-            divisors=(max_acceleration, 2.0 * ds[:, None]),
-        )
-        acceleration_x = (
-            _scale_units(
-                second_x,
+        if linear:
+            acceleration_x = self._linear_strip(
+                derivative, twice_ds, max_acceleration, coordinate_scale=coordinate
+            )
+            acceleration_y = -acceleration_x
+        else:
+            common = _scale_units(
+                derivative,
                 coordinate,
                 self._speed_scale,
                 2,
-                divisors=(max_acceleration,),
+                divisors=(max_acceleration, twice_ds),
             )
-            - common
-        )
-        acceleration_y = (
-            _scale_units(
-                second_y,
-                coordinate,
-                self._speed_scale,
-                2,
-                divisors=(max_acceleration,),
+            acceleration_x = (
+                _scale_units(
+                    second_x,
+                    coordinate,
+                    self._speed_scale,
+                    2,
+                    divisors=(max_acceleration,),
+                )
+                - common
             )
-            + common
-        )
+            acceleration_y = (
+                _scale_units(
+                    second_y,
+                    coordinate,
+                    self._speed_scale,
+                    2,
+                    divisors=(max_acceleration,),
+                )
+                + common
+            )
         normalized_velocity = _scale_units(
             derivative, coordinate, self._speed_scale, 1, divisors=(max_velocity,)
         )
@@ -1245,8 +1325,7 @@ class ToppraTrajectory:
         # the same reachable envelope without quadratic LP elimination.
         if not np.isfinite(a).all() or not np.isfinite(b).all():
             raise ValueError("path speed constraints must be finite")
-        strip_count = (a.shape[1] - 2) // 2
-        coefficient = np.max(np.abs(a[:, :strip_count]), axis=1)
+        coefficient = a[:, 0]
         change = np.divide(
             1.0,
             coefficient,
@@ -1319,9 +1398,19 @@ class ToppraTrajectory:
     ) -> np.ndarray:
         """Bound physical acceleration without subtracting large LP products."""
         q_s, q_ss = derivatives
+        widths = np.diff(self._grid)
+        if self.waypoints.shape[0] == 2:
+            # All three acceleration controls are q_s * u. The spline
+            # magnitude used in the rounding allowance is |q_s * u| too.
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                slope = _scale_units(
+                    q_s[0], 1.0, self._speed_scale, 2, divisors=(self.max_acceleration,)
+                )
+                u = (x[intervals + 1] - x[intervals]) / (2.0 * widths[intervals])
+                bound = np.max(np.abs(slope)) * np.abs(u)
+                return bound + (64.0 * np.finfo(float).eps) * (bound + bound)
         result = np.empty(intervals.size)
         chunk = max(1, (1 << 13) // self.dof)
-        widths = np.diff(self._grid)
         for begin in range(0, intervals.size, chunk):
             index = intervals[begin : begin + chunk]
             ds = widths[index, None]

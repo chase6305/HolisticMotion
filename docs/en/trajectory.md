@@ -34,9 +34,11 @@ speed at each forward step. It needs no external LP/QP solver or upstream
 TOPPRA package.
 
 A two-waypoint natural spline is a straight line. Its derivative is constant,
-so the three acceleration bounds for each moving joint coincide. NumPy uses
-one copy per joint and interval. It computes the squared-speed profile from
-the velocity cap and the cumulative acceleration budgets from both ends.
+so every acceleration constraint bounds the change in squared path speed.
+NumPy retains the tightest bound for each interval. It compares nearly tied
+joints at the interval's actual width to preserve floating-point rounding.
+The velocity cap and cumulative acceleration budgets from both ends determine
+the squared-speed profile.
 It checks feasibility at the boundaries and constraints on every interval
 of the caller's grid. A two-node grid with both endpoints at rest needs
 refinement.
