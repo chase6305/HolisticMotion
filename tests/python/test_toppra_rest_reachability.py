@@ -277,6 +277,32 @@ def test_exact_stop_invalidates_the_next_predicted_transition(end_x):
     np.testing.assert_array_equal(actual, solve_intervals(*args))
 
 
+def test_repeated_stops_and_changing_caps_across_transition_batches():
+    # Start with repeated stops. After each stop, |32(y - x)| <= 1
+    # lets the trajectory reach x = 1/4 before the next x + y <= 1/4.
+    count, width = 1201, 48
+    generator = np.random.default_rng(487)
+    inverse_cap = np.exp2(generator.integers(-6, 3, count))
+    b = generator.uniform(0.25, 1.25, (count, width))
+    b[:195] = 32.0
+    inverse_cap[:195] = 0.25
+    a = -b
+    stops = np.arange(8, 195, 13)
+    a[stops] = b[stops] = 4.0
+    inverse_cap[stops] = 4.0
+
+    # The remaining caps produce scattered changes in both directions.
+    # Include masked rows among them and finish with nonzero speed.
+    a[::3, 0] = 0.25
+    b[::3, 0] = 0.0
+    inverse_cap[-1] = 1.0
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 0.0, 0.125
+    actual = ToppraTrajectory._solve_intervals(*args)
+    np.testing.assert_array_equal(actual[stops + 1], 0.0)
+    np.testing.assert_array_equal(actual, solve_intervals(*args))
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("end_x", [0.0, 0.03125])
 def test_long_ramps_correct_changed_active_strips(reverse, end_x):
