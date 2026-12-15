@@ -27,6 +27,11 @@ _SLOW_SPEED_FACTOR = 2.0**64
 # gives an infinite cap when inverted.
 _MIN_INVERSE_CAP = 1.0 / float(np.finfo(float).max)
 _LARGE_GEOMETRY = np.sqrt(np.finfo(float).max) / 16.0
+# Below this magnitude, even a relative shift of one machine epsilon
+# is subnormal. A 128-bit shift brings the smallest float64 difference
+# to 2**-946, leaving room for interval coefficients and their rounding.
+_SMALL_GEOMETRY = np.finfo(float).tiny / np.finfo(float).eps
+_SMALL_COORDINATE_UNIT = 2.0**-128
 _TRANSITION_ROUNDOFF = 8.0 * np.finfo(float).eps
 _PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
 
@@ -34,7 +39,7 @@ _PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
 def _scale_units(
     value: np.ndarray,
     coordinate_scale: np.ndarray,
-    speed_scale: float,
+    speed_scale: float | np.ndarray,
     order: int,
     *,
     divisors: tuple = (),
@@ -90,6 +95,17 @@ class _NaturalCubicPath:
                 raise ValueError("spline derivative coefficients must be finite")
             self._coefficient_scale = scale
             self._normalized_coefficients = blocks
+
+    def _restore_coordinates(self, units: np.ndarray) -> None:
+        """Keep the solved coefficients for sampling in normalized units."""
+        if self._coefficient_scale is None:
+            self._normalized_coefficients = self.b, self.c, self.d
+            self._coefficient_scale = units
+        else:
+            self._coefficient_scale *= units
+        with np.errstate(under="ignore"):
+            self.a *= units
+            self.b, self.c, self.d = (v * units for v in (self.b, self.c, self.d))
 
     @staticmethod
     def _derivative_coefficients(h, slopes):
@@ -224,8 +240,9 @@ class _NaturalCubicPath:
 
         position, first, second = self._evaluate(value)
         if self._coefficient_scale is not None:
-            first = first * self._coefficient_scale
-            second = second * self._coefficient_scale
+            with np.errstate(under="ignore"):
+                first = first * self._coefficient_scale
+                second = second * self._coefficient_scale
         return position, first, second
 
     def _evaluate(
@@ -256,7 +273,8 @@ class _NaturalCubicPath:
             b, c, d = coefficients[0][row], coefficients[1][row], coefficients[2][row]
             correction = delta * (b + delta * (c + delta * d))
             if self._coefficient_scale is not None:
-                correction *= self._coefficient_scale
+                with np.errstate(under="ignore"):
+                    correction *= self._coefficient_scale
             position = a + correction
             twice_c = 2.0 * c
             first = b + delta * (twice_c + (3.0 * delta) * d)
@@ -293,7 +311,8 @@ class _NaturalCubicPath:
         correction += b
         correction *= offsets
         if self._coefficient_scale is not None:
-            correction *= self._coefficient_scale
+            with np.errstate(under="ignore"):
+                correction *= self._coefficient_scale
         del offsets
         a = self.a.take(index, axis=0, mode="clip", out=position)
         a += correction
@@ -1041,7 +1060,11 @@ class ToppraTrajectory:
             lengths = np.linalg.norm(delta, axis=1)
         if not np.isfinite(delta).all():
             raise ValueError("waypoint differences must be finite")
-        moving = np.any(delta != 0.0, axis=0)
+        np.abs(delta, out=delta)
+        span = delta[0] if len(delta) == 1 else delta.max(axis=0)
+        moving = span > 0.0
+        small = moving & (span < _SMALL_GEOMETRY)
+        del span
         self._moving_axes = slice(None) if moving.all() else np.flatnonzero(moving)
         # Scattering samples back to their original columns pays off when
         # most joints are fixed. An affine spline already broadcasts one row.
@@ -1051,7 +1074,7 @@ class ToppraTrajectory:
         if not np.isfinite(lengths).all():
             # Squaring large coordinates can overflow a representable norm.
             # Preserve the ordinary path and use scaled norms only when needed.
-            scale = np.max(np.abs(delta), axis=1)
+            scale = delta.max(axis=1)
             with np.errstate(over="ignore", under="ignore"):
                 normalized = np.divide(
                     delta,
@@ -1073,9 +1096,23 @@ class ToppraTrajectory:
             waypoint_s = np.concatenate(([0.0], np.cumsum(lengths / np.max(lengths))))
         waypoint_s /= waypoint_s[-1]
         self._waypoint_s = waypoint_s
-        self._path_model = _NaturalCubicPath(
-            waypoint_s, points[:, self._moving_axes] if self._sparse_spline else points
-        )
+        # Scale tiny moving axes and their limits by the same exact power
+        # of two. Keep the chord lengths in the caller's coordinate system.
+        units = None
+        values = points[:, self._moving_axes] if self._sparse_spline else points
+        if small.any():
+            units = np.where(small, _SMALL_COORDINATE_UNIT, 1.0)
+            physical_limits = self.max_velocity, self.max_acceleration
+            # A bound beyond the largest finite scaled derivative imposes
+            # no further restriction on representable values.
+            largest = np.finfo(float).max * units
+            self.max_velocity = np.minimum(self.max_velocity, largest) / units
+            self.max_acceleration = np.minimum(self.max_acceleration, largest) / units
+            if self._sparse_spline:
+                units = units[self._moving_axes]
+            values = values / units
+        self._path_model = _NaturalCubicPath(waypoint_s, values)
+        del values, small
 
         if gridpoints is None:
             grid = _default_grid(waypoint_s, grid_size)
@@ -1127,6 +1164,9 @@ class ToppraTrajectory:
         )
         # Sampling uses the validated grid and evaluates derivatives on demand.
         self._grid = self._result.gridpoints
+        if units is not None:
+            self._path_model._restore_coordinates(units)
+            self.max_velocity, self.max_acceleration = physical_limits
         coordinate_scale = self._path_model._coefficient_scale
         self._boundary_velocity = None
         if (self._speed_scale != 1.0 or coordinate_scale is not None) and (
@@ -1135,10 +1175,16 @@ class ToppraTrajectory:
             # Avoid a round trip through the solver units when sampling
             # at either prescribed boundary.
             with np.errstate(under="ignore"):
-                self._boundary_velocity = (
-                    q_s[[0, -1]] * self._result.path_speeds[[0, -1], None]
-                )
-        if coordinate_scale is not None:
+                rates = self._result.path_speeds[[0, -1], None]
+                if units is None:
+                    self._boundary_velocity = q_s[[0, -1]] * rates
+                else:
+                    self._boundary_velocity = _scale_units(
+                        q_s[[0, -1]], units, rates, 1
+                    )
+        if units is not None:
+            self._sample_unit_factors = (None, None)
+        elif coordinate_scale is not None:
             factors = []
             # Stationary columns have a unit coordinate scale. Include them
             # when choosing between direct and exponent-safe multiplication.
@@ -1634,7 +1680,10 @@ class ToppraTrajectory:
         end_velocity: float,
         derivatives: tuple[np.ndarray, np.ndarray],
     ) -> ToppraResult:
-        a, b, inverse_cap, boundary_caps = self._interval_coefficients(*derivatives)
+        # A very loose bound can yield a ratio below the float range.
+        # Even the largest finite squared speed cannot make it binding.
+        with np.errstate(under="ignore"):
+            a, b, inverse_cap, boundary_caps = self._interval_coefficients(*derivatives)
         with np.errstate(over="ignore", under="ignore"):
             normalized_start = start_velocity / self._speed_scale
             normalized_end = end_velocity / self._speed_scale
@@ -2326,7 +2375,8 @@ class ToppraTrajectory:
             slope = slope + 0.0
             q = np.multiply(s, slope, out=q)
             if coordinate_scale is not None:
-                q *= coordinate_scale
+                with np.errstate(under="ignore"):
+                    q *= coordinate_scale
             q += self.waypoints[0]
             velocity = np.multiply(slope, speed, out=velocity)
             acceleration = np.multiply(slope, accel, out=acceleration)

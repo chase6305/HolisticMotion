@@ -50,6 +50,10 @@ solving and sampling, then restore the requested physical units. Positive reacha
 remain valid at small magnitudes; unrepresentable boundary speeds raise
 `ValueError`. Both backends keep inactive joint constraints finite when a
 normalized limit underflows, including their Torch adjoints.
+In NumPy, a joint that moves by a subnormal amount can still constrain the
+path. The solver scales that coordinate and its limits by the same power of
+two after computing the physical chord lengths. The trajectory's public
+arrays and samples use the original units.
 For very large NumPy geometry, the spline solve scales coordinate differences
 per axis and acceleration constraints normalize before short-interval division.
 Large-coordinate sampling combines motion in normalized spline coordinates,
