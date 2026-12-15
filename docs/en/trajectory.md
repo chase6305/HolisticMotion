@@ -328,6 +328,11 @@ Near a stop, its dynamics residual is compared against the scale of all terms
 in the interval equation, so changing time units does not turn cancellation
 roundoff into a spurious validation failure.
 
+For two adjacent squared path speeds `x` and `y`, NumPy stores each
+acceleration constraint once as `|a*x + b*y| <= 1`. It orients the coefficients
+so `b >= 0` and uses the two sides of the same strip to compute upper and lower
+bounds. The interval velocity limit applies independently to both speeds.
+
 For multi-waypoint paths, NumPy evaluates transitions at neighboring speed
 caps in batches. The sequential solver reuses a transition only when the
 actual input equals that cap exactly. Otherwise it recomputes the transition

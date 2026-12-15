@@ -14,10 +14,11 @@ def test_straight_path_keeps_one_acceleration_strip_per_interval(
     matrices = []
     validate = ToppraTrajectory._validate_speed_profile
 
-    def check_strips(a, b, x):
-        matrices.append((a.shape, b.shape))
-        np.testing.assert_array_equal(a[:, :-2], -b[:, :-2])
-        return validate(a, b, x)
+    def check_strips(a, b, inverse_cap, x):
+        matrices.append((a.shape, b.shape, inverse_cap.shape))
+        np.testing.assert_array_equal(a, -b)
+        assert np.all(b >= 0.0)
+        return validate(a, b, inverse_cap, x)
 
     monkeypatch.setattr(
         ToppraTrajectory, "_validate_speed_profile", staticmethod(check_strips)
@@ -29,9 +30,9 @@ def test_straight_path_keeps_one_acceleration_strip_per_interval(
         np.full(3, limit),
         gridpoints=grid,
     )
-    # Two opposite acceleration bounds and two independent velocity caps.
-    shape = (len(grid) - 1, 4)
-    assert matrices == [(shape, shape)]
+    # One symmetric strip per interval and a common cap at both ends.
+    shape = (len(grid) - 1, 1)
+    assert matrices == [(shape, shape, (1,))]
     np.testing.assert_array_equal(trajectory.result.gridpoints, grid)
 
 

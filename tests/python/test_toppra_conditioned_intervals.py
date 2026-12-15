@@ -272,31 +272,59 @@ def test_local_repair_avoids_global_slowdown_near_flat_inflection(
     assert np.max(np.abs(actual_acceleration) / acceleration) <= 1.0 + 2e-8
 
 
+@pytest.mark.parametrize(
+    "a,b,inverse_cap,x",
+    [
+        (-2.0, 1.0, 0.0, [1.0, 0.0]),
+        (1.0, 2.0, 0.0, [0.0, 1.0]),
+        (0.0, 0.0, 2.0, [1.0, 0.0]),
+        (0.0, 0.0, 2.0, [0.0, 1.0]),
+    ],
+)
+def test_validation_checks_both_strip_sides_and_both_velocity_caps(
+    a, b, inverse_cap, x
+):
+    with pytest.raises(RuntimeError, match="violates interval constraints"):
+        ToppraTrajectory._validate_speed_profile(
+            np.array([[a]]), np.array([[b]]), np.array([inverse_cap]), np.array(x)
+        )
+
+
 def test_conditioned_acceleration_residual_defers_to_physical_check():
-    a = np.array([[1e8, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5]])
-    assert ToppraTrajectory._validate_speed_profile(a, b, np.ones(2)).tolist() == [0]
+    a = np.array([[-1e8, 2.0]])
+    b = np.array([[1e8, 0.0]])
+    inverse_cap = np.array([0.5])
+    assert ToppraTrajectory._validate_speed_profile(
+        a, b, inverse_cap, np.ones(2)
+    ).tolist() == [0]
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "velocity", "velocity_second_row"])
 def test_physical_deferral_keeps_velocity_and_ordinary_residual_checks(kind):
-    a = np.array([[1e8, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5]])
+    a = np.array([[-1e8, 2.0]])
+    b = np.array([[1e8, 0.0]])
+    inverse_cap = np.array([0.5])
     if kind == "ordinary":
         a[0, 0], b[0, 0] = 0.0, 0.0
     elif kind == "velocity":
-        a[0, -2] = 2.0
+        inverse_cap[0] = 2.0
     else:
-        a = np.vstack((a, [0.0, 0.0, 2.0, 0.0]))
-        b = np.vstack((b, [0.0, 0.0, 0.0, 0.5]))
+        a = np.vstack((a, [0.0, 0.0]))
+        b = np.vstack((b, [0.0, 0.0]))
+        inverse_cap = np.array([0.5, 2.0])
     with pytest.raises(RuntimeError, match="violates interval constraints"):
-        ToppraTrajectory._validate_speed_profile(a, b, np.ones(a.shape[0] + 1))
+        ToppraTrajectory._validate_speed_profile(
+            a, b, inverse_cap, np.ones(a.shape[0] + 1)
+        )
 
 
 def test_conditioned_envelope_defers_affected_ordinary_interval():
-    a = np.array([[1e8, 0.0, 0.5, 0.0], [0.0, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 0.5]])
-    assert ToppraTrajectory._validate_speed_profile(a, b, np.ones(3)).tolist() == [0, 1]
+    a = np.array([[-1e8, 0.0], [0.0, 2.0]])
+    b = np.array([[1e8, 0.0], [0.0, 0.0]])
+    inverse_cap = np.full(2, 0.5)
+    assert ToppraTrajectory._validate_speed_profile(
+        a, b, inverse_cap, np.ones(3)
+    ).tolist() == [0, 1]
 
 
 @pytest.mark.parametrize("clock", [1.0, 1e40, 1e-80])

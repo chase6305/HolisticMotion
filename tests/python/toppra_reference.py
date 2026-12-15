@@ -25,8 +25,12 @@ def _intersect(coefficients, rhs, lower, upper):
     return lower, upper
 
 
-def solve_intervals(a, b, projected, start_x, end_x):
+def solve_intervals(a, b, inverse_cap, projected, start_x, end_x):
     """Propagate both endpoints at every node, including intervals containing rest."""
+    # Expand both sides and both velocity bounds before the general LP.
+    zeros = np.zeros_like(inverse_cap)
+    a = np.column_stack((a, -a, inverse_cap, zeros))
+    b = np.column_stack((b, -b, zeros, inverse_cap))
     controllable = np.empty((len(a) + 1, 2))
     controllable[-1] = end_x, end_x
     for index in range(len(a) - 1, -1, -1):

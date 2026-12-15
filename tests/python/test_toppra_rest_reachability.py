@@ -95,59 +95,94 @@ def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
             ToppraTrajectory(*args, **options)
 
 
+def test_turnaround_uses_one_oriented_strip_per_control_and_moving_joint(monkeypatch):
+    # At s = 0, 1/2, 1 the first joint has slopes (3, 0, -3) and
+    # curvatures (0, -12, 0). The second traces the reflected path
+    # with double the limits. The last joint stays still.
+    recorded = []
+    solve = ToppraTrajectory._solve_intervals
+
+    def observe(a, b, inverse_cap, projected, start_x, end_x):
+        recorded.append((a, b, inverse_cap))
+        return solve(a, b, inverse_cap, projected, start_x, end_x)
+
+    monkeypatch.setattr(ToppraTrajectory, "_solve_intervals", staticmethod(observe))
+    trajectory = ToppraTrajectory(
+        [[0.0, 0.0, 1.0], [1.0, -1.0, 1.0], [0.0, 0.0, 1.0]],
+        [1.0, 2.0, 1.0],
+        [1.0, 2.0, 1.0],
+        gridpoints=[0.0, 0.5, 1.0],
+    )
+    ((a, b, inverse_cap),) = recorded
+    np.testing.assert_array_equal(
+        a, [[-3.0, -1.5, -9.0, -4.5, 0.0, 0.0], [12.0, 6.0, -3.0, -1.5, -3.0, -1.5]]
+    )
+    np.testing.assert_array_equal(
+        b, [[3.0, 1.5, 3.0, 1.5, 12.0, 6.0], [0.0, 0.0, 9.0, 4.5, 3.0, 1.5]]
+    )
+    np.testing.assert_array_equal(inverse_cap, [9.0, 9.0])
+    np.testing.assert_allclose(
+        trajectory.result.path_speeds, [0.0, np.sqrt(1.0 / 12.0), 0.0]
+    )
+
+
 def test_moving_boundary_checks_forward_feasibility_on_the_rest_prefix():
     # x + y <= 1 permits rest at the first two nodes. The start passes the
     # initial relative tolerance, but no nonnegative y can follow it.
-    a = np.array([[1.0, -1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
-    b = np.array([[1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]])
-    projected = _projection_caps(a, b)
+    a = np.array([[1.0], [0.0]])
+    b = np.ones_like(a)
+    inverse_cap = np.ones(2)
+    projected = _projection_caps(a, b, inverse_cap)
     for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
         with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
-            solve(a, b, projected, 1.0 + 5e-13, 0.25)
+            solve(a, b, inverse_cap, projected, 1.0 + 5e-13, 0.25)
 
 
 def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
     # The small negative y coefficient magnifies a tolerable discrepancy in x.
     # A greedy upper-bound step alone would accept the prescribed end speed.
-    a = np.array([[1.0, -1.0, 0.5, 0.0]])
-    b = np.array([[-1e-4, 1e-4, 0.0, 0.5]])
-    projected = _projection_caps(a, b)
+    a = np.array([[-1.0]])
+    b = np.array([[1e-4]])
+    inverse_cap = np.array([0.5])
+    projected = _projection_caps(a, b, inverse_cap)
     end = 0.25
     start = 1.0 + 1e-4 * end
     for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
-        np.testing.assert_array_equal(solve(a, b, projected, start, end), [start, end])
+        np.testing.assert_array_equal(
+            solve(a, b, inverse_cap, projected, start, end), [start, end]
+        )
         with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
-            solve(a, b, projected, start + 5e-13, end)
+            solve(a, b, inverse_cap, projected, start + 5e-13, end)
 
 
 @pytest.mark.parametrize("end_x", [0.0, 0.125])
 @pytest.mark.parametrize("pattern", ["mixed", "uncapped", "tight"])
-def test_packed_transitions_match_sequential_bounds_across_chunks(pattern, end_x):
-    # Use enough rows to span several batches. Positive and negative halves
-    # encode |change in squared speed| <= 1 / coefficient.
+def test_batched_transitions_match_sequential_bounds_across_chunks(pattern, end_x):
+    # Span several batches. Each strip limits the squared speed change.
     count, width = 529, 33
     generator = np.random.default_rng(3803)
     coefficients = generator.uniform(0.1, 1.0, (count, width))
-    velocity = np.ones((count, 1))
+    inverse_cap = np.ones(count)
     if pattern == "uncapped":
         # Local caps are infinite, while successive reachable bounds are finite.
-        velocity.fill(0.0)
+        inverse_cap.fill(0.0)
     if pattern == "tight":
         # Nearly every step needs to be recomputed with its actual neighbor.
         coefficients *= 1024.0
     left, right = coefficients, -coefficients
     if pattern == "mixed":
         # Include rows with no coupled terms, no positive b and varying
-        # packed widths, even at the beginning and end of the input.
+        # active masks, even at the beginning and end of the input.
         right[::3, ::2] = 0.0
         right[::4] = 0.0
-        velocity[::4] = 0.0
+        inverse_cap[::4] = 0.0
         right[1::5] = left[1::5]
-    zeros = np.zeros_like(velocity)
-    a = np.concatenate((left, -left, velocity, zeros), axis=1)
-    b = np.concatenate((right, -right, zeros, velocity), axis=1)
-    projected = _projection_caps(a, b)
+    a = np.where(right < 0.0, -left, left)
+    b = np.abs(right)
+    projected = _projection_caps(a, b, inverse_cap)
     start_x = 0.0
-    expected = solve_intervals(a, b, projected, start_x, end_x)
-    actual = ToppraTrajectory._solve_intervals(a, b, projected, start_x, end_x)
+    expected = solve_intervals(a, b, inverse_cap, projected, start_x, end_x)
+    actual = ToppraTrajectory._solve_intervals(
+        a, b, inverse_cap, projected, start_x, end_x
+    )
     np.testing.assert_array_equal(actual, expected)

@@ -238,32 +238,31 @@ def _positive_vector(value: Sequence[float], dof: int, name: str) -> np.ndarray:
     return result
 
 
-def _intersect_bounds(
-    coefficients: np.ndarray, rhs: np.ndarray, lower: float, upper: float
-) -> tuple[float, float]:
-    """Intersect a scalar interval with ``coefficients * value <= rhs``."""
+def _intersect_bounds(a, b, lower, upper, cap):
+    """Intersect |a*x + b*y| <= 1 with the controllable y interval."""
 
-    positive = coefficients > 0.0
-    negative = coefficients < 0.0
-    if ((coefficients == 0.0) & (rhs < -1e-12)).any():
+    # The strips are oriented so that b >= 0. Their positive side
+    # uses the least possible y, the negative side the greatest y.
+    rhs = 1.0 - b * lower
+    nonzero = a != 0.0
+    if (~nonzero & (rhs < -1e-12)).any():
         return 1.0, 0.0
-    lower = max(
-        lower, float((rhs[negative] / coefficients[negative]).max(initial=-np.inf))
-    )
-    upper = min(
-        upper, float((rhs[positive] / coefficients[positive]).min(initial=np.inf))
-    )
-    return lower, upper
+    negative = a < 0.0
+    lo = max(0.0, float((rhs[negative] / a[negative]).max(initial=-np.inf)))
+    rhs[negative] = -1.0 - b[negative] * upper
+    hi = min(cap, float((rhs[nonzero] / a[nonzero]).min(initial=np.inf)))
+    return lo, hi
 
 
-def _pack_constraints(a, b, mask):
-    # Boolean selection keeps each interval's constraints in their original
-    # order. Offsets delimit the variable-length rows without Python objects.
-    offsets = np.concatenate(([0], np.cumsum(np.count_nonzero(mask, axis=1))))
-    return a[mask], b[mask], offsets
+def _transition_limits(rhs, coefficients, valid):
+    if valid is None:
+        rhs /= coefficients
+        return rhs.min(axis=-1)
+    np.divide(rhs, coefficients, out=rhs, where=valid)
+    return rhs.min(axis=-1, where=valid, initial=np.inf)
 
 
-def _forward_limits(a, b, x, stop_cap):
+def _forward_limits(a, b, x, stop_cap, valid):
     # Apply rounding before division so a tiny coefficient cannot amplify
     # a dimensionless residual at a projected boundary.
     rhs = a * x
@@ -275,41 +274,41 @@ def _forward_limits(a, b, x, stop_cap):
         stop = (np.abs(rhs) <= rounding) & (b * stop_cap > rounding)
         rhs += rounding
         rhs[stop] = 0.0
-    rhs /= b
-    return rhs
+    return _transition_limits(rhs, b, valid)
 
 
-def _limits_at_caps(a, b, offsets, caps, *, forward):
+def _limits_at_caps(a, b, valid, caps, *, forward):
     """Evaluate independent transitions assuming the neighboring cap is attained."""
-
-    lengths = np.diff(offsets)
-    chunk = max(1, (1 << 14) // int(lengths.max(initial=1)))
-    result = np.full(len(caps), np.inf)
-    # A speculative neighbor may be unbounded. Only reuse a transition
-    # after the sequential pass confirms its exact input.
+    result = np.empty(len(caps))
+    chunk = max(1, (1 << 14) // a.shape[1])
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         for begin in range(0, len(caps), chunk):
-            end = min(begin + chunk, len(caps))
-            columns = slice(offsets[begin], offsets[end])
-            values = np.repeat(caps[begin:end], lengths[begin:end])
+            rows = slice(begin, begin + chunk)
+            values = caps[rows, None]
+            mask = None if valid is None else valid[rows]
             if forward:
-                limits = _forward_limits(a[columns], b[columns], values, None)
+                result[rows] = _forward_limits(a[rows], b[rows], values, None, mask)
             else:
-                limits = (1.0 - b[columns] * values) / a[columns]
-            # reduceat treats repeated offsets as singletons. Empty rows
-            # impose no bound, so leave them at infinity.
-            present = begin + np.flatnonzero(lengths[begin:end])
-            starts = offsets[present] - offsets[begin]
-            result[present] = np.minimum.reduceat(limits, starts)
-            del limits
+                result[rows] = _transition_limits(
+                    -1.0 - b[rows] * values, a[rows], mask
+                )
     return result
 
 
 def _controllable_bounds(
-    a: np.ndarray, b: np.ndarray, projected: np.ndarray, end_x: float
+    a: np.ndarray,
+    b: np.ndarray,
+    inverse_cap: np.ndarray,
+    projected: np.ndarray,
+    end_x: float,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Propagate controllable squared-speed intervals from the end of the path."""
 
+    # For any nonnegative y, each positive a bounds x by 1/a.
+    # The independent velocity limit bounds both x and y.
+    fixed = np.maximum(a.max(axis=1, initial=0.0), inverse_cap)
+    caps = np.divide(1.0, fixed, out=np.full_like(fixed, np.inf), where=fixed > 0.0)
+    np.minimum(caps, projected, out=caps)
     prefix = len(a)
     upper = np.empty(prefix + 1)
     upper[-1] = end_x
@@ -319,12 +318,11 @@ def _controllable_bounds(
         lower[-1] = end_x
         while prefix and lower[prefix] > 0.0:
             index = prefix - 1
-            # For a*x + b*y <= 1, intersect x with the least restrictive
-            # endpoint of y. Pair elimination already accounts for coupled
-            # lower and upper bounds on y.
-            bb = b[index]
-            rhs = 1.0 - bb * np.where(bb > 0.0, lower[prefix], upper[prefix])
-            lo, hi = _intersect_bounds(a[index], rhs, 0.0, projected[index])
+            if 1.0 - inverse_cap[index] * lower[prefix] < -1e-12:
+                raise ValueError(f"path is infeasible near gridpoint {index}")
+            lo, hi = _intersect_bounds(
+                a[index], b[index], lower[prefix], upper[prefix], caps[index]
+            )
             if not (isfinite(lo) and isfinite(hi)) or lo > hi + 1e-12 * max(
                 abs(lo), abs(hi)
             ):
@@ -335,37 +333,38 @@ def _controllable_bounds(
             return lower, upper
 
     # Once the successor includes rest, x = y = 0 makes rest feasible at
-    # every earlier node as well. For b >= 0 choose y = 0, so only the
-    # largest positive a constrains x. Negative b couples x to the next cap.
-    a, b = a[:prefix], b[:prefix]
-    fixed = np.where(b >= 0.0, a, 0.0).max(axis=1, initial=0.0)
-    caps = np.divide(1.0, fixed, out=np.full_like(fixed, np.inf), where=fixed > 0.0)
-    np.minimum(caps, projected[:prefix], out=caps)
-    back_a, back_b, offsets = _pack_constraints(a, b, (a > 0.0) & (b < 0.0))
-    # Compute the transitions from the local caps in one pass. Whenever
-    # the actual successor differs, redo that row with the exact value.
+    # every earlier node as well. For a >= 0, y = 0 is least restrictive.
+    # Negative a couples x to the successor's upper bound.
+    a, b, caps = a[:prefix], b[:prefix], caps[:prefix]
+    coupled = a < 0.0
+    if not coupled.any():
+        if not np.isfinite(caps).all():
+            index = int(np.flatnonzero(~np.isfinite(caps))[-1])
+            raise ValueError(f"path is infeasible near gridpoint {index}")
+        upper[:prefix] = caps
+        return lower, upper
+    all_coupled = coupled.all(axis=1)
+    if all_coupled.all():
+        coupled = None
     upper[:prefix] = caps
-    bounds = _limits_at_caps(
-        back_a, back_b, offsets, upper[1 : prefix + 1], forward=False
-    )
+    bounds = _limits_at_caps(a, b, coupled, upper[1 : prefix + 1], forward=False)
     np.minimum(caps, bounds, out=upper[:prefix])
     for index in range(prefix - 1, -1, -1):
         if index + 1 < prefix and upper[index + 1] != caps[index + 1]:
-            begin, end = offsets[index], offsets[index + 1]
-            if begin < end:
-                limits = (1.0 - back_b[begin:end] * upper[index + 1]) / back_a[
-                    begin:end
-                ]
-                upper[index] = min(caps[index], float(limits.min()))
+            mask = None if all_coupled[index] else coupled[index]
+            before = _transition_limits(
+                -1.0 - b[index] * upper[index + 1], a[index], mask
+            )
+            upper[index] = min(caps[index], before)
         if not isfinite(upper[index]) or upper[index] < 0.0:
             raise ValueError(f"path is infeasible near gridpoint {index}")
     return lower, upper
 
 
-def _check_forward_bounds(a, b, x, lower, reachable):
+def _check_forward_bounds(a, b, inverse_cap, x, lower, reachable):
     """Check the other side of each moving-boundary forward intersection."""
 
-    # A nonpositive b can rule out a step but never reduces its maximum y.
+    # The opposite side of each strip can only raise the minimum y.
     # Once all maxima are known these checks are independent across rows.
     # Test the raw maximum before clamping y to the successor floor.
     chunk = max(1, (1 << 14) // a.shape[1])
@@ -373,20 +372,33 @@ def _check_forward_bounds(a, b, x, lower, reachable):
         rows = slice(begin, begin + chunk)
         product = a[rows] * x[rows, None]
         rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(product))
-        rhs = (1.0 - product) + rounding
         bb = b[rows]
-        failed = ((bb == 0.0) & (rhs < -1e-12)).any(axis=1)
-        # A rounded stop sets a nonnegative rhs to zero only when the
-        # successor floor is zero. For b < 0 neither value raises that floor.
-        negative = bb < 0.0
-        np.divide(rhs, bb, out=rhs, where=negative)
-        rhs[~negative] = -np.inf
+        fixed = bb == 0.0
+        failed = (fixed & ((1.0 - product) + rounding < -1e-12)).any(axis=1)
+        speed = inverse_cap[rows] * x[rows]
+        failed |= (
+            (1.0 - speed) + (8.0 * np.finfo(float).eps) * np.maximum(1.0, speed)
+        ) < -1e-12
+        # -a*x - b*y <= 1 gives a lower bound wherever b > 0.
+        # Rounding a stop at a zero successor floor cannot raise that floor.
+        rhs = (-1.0 - product) - rounding
+        np.divide(rhs, bb, out=rhs, where=~fixed)
+        rhs[fixed] = -np.inf
         lo = np.maximum(lower[rows], rhs.max(axis=1))
         hi = reachable[rows]
         failed |= lo > hi + 1e-12 * np.maximum(np.abs(lo), np.abs(hi))
         if failed.any():
             index = begin + int(np.argmax(failed))
             raise RuntimeError(f"TOPPRA forward pass failed at gridpoint {index}")
+
+
+def _check_finite_constraints(a, b, inverse_cap):
+    if (
+        not np.isfinite(a).all()
+        or not np.isfinite(b).all()
+        or not np.isfinite(inverse_cap).all()
+    ):
+        raise ValueError("path speed constraints must be finite")
 
 
 def _velocity_projection_caps(aa, bb, velocity):
@@ -439,17 +451,18 @@ def _cross_block_caps(ai, bi, aj, bj):
     return bound.min(axis=(1, 2))
 
 
-def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _pair_projection_caps(
+    a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
+) -> np.ndarray:
     """Eliminate y from symmetric strips in bounded blocks.
 
-    The first K columns and next K columns are opposite half-planes. Each
-    distinct pair gives |a_i*b_j - b_i*a_j|*x <= |b_i| + |b_j|. Include the
+    Each distinct pair of strips gives
+    |a_i*b_j - b_i*a_j|*x <= |b_i| + |b_j|. Include the
     positive-y velocity half-plane separately. The scalar backward solve
     retains zero-b bounds.
     """
-    if not np.isfinite(a).all() or not np.isfinite(b).all():
-        raise ValueError("path speed constraints must be finite")
-    count = (a.shape[1] - 2) // 2
+    _check_finite_constraints(a, b, inverse_cap)
+    count = a.shape[1]
     if count == 0:
         return np.full(a.shape[0], np.inf)
     # Balance the strip blocks so a single trailing column does not force
@@ -485,32 +498,35 @@ def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     chunk = max(1, min(4096, target // count))
     for offset in range(0, a.shape[0], chunk):
         rows = slice(offset, offset + chunk)
-        velocity = _velocity_projection_caps(
-            a[rows, :count], b[rows, :count], b[rows, -1:]
-        )
+        velocity = _velocity_projection_caps(a[rows], b[rows], inverse_cap[rows, None])
         np.minimum(result[rows], velocity, out=result[rows])
     return result.astype(float, copy=False)
 
 
-def _projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _projection_caps(
+    a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
+) -> np.ndarray:
     """Screen large float64 problems before the complete pair elimination."""
 
-    count = (a.shape[1] - 2) // 2
+    count = a.shape[1]
     if count < 48 or a.dtype != np.float64 or b.dtype != np.float64:
-        return _pair_projection_caps(a, b)
-    if not np.isfinite(a).all() or not np.isfinite(b).all():
-        raise ValueError("path speed constraints must be finite")
+        return _pair_projection_caps(a, b, inverse_cap)
+    _check_finite_constraints(a, b, inverse_cap)
     result = np.empty(a.shape[0])
     # Keep each normal matrix near 64 KiB, independently of the row count.
     chunk = max(1, min(4096, (1 << 13) // count))
     for offset in range(0, a.shape[0], chunk):
         result[offset : offset + chunk] = _screened_projection_caps(
-            a[offset : offset + chunk], b[offset : offset + chunk]
+            a[offset : offset + chunk],
+            b[offset : offset + chunk],
+            inverse_cap[offset : offset + chunk],
         )
     return result
 
 
-def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _screened_projection_caps(
+    a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
+) -> np.ndarray:
     """Retain every pair that can improve a pilot cap, or use all pairs.
 
     With c = a*sign(b), d = abs(b), and any center z, a pair's inverse cap
@@ -520,13 +536,12 @@ def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     the complete elimination. The pilot search need not converge.
     """
 
-    count = (a.shape[1] - 2) // 2
-    aa, bb = a[:, :count], b[:, :count]
+    count = a.shape[1]
     # Exact opposite normals constrain only y-x. Their pair determinants
     # cancel bit for bit, including when their magnitudes differ by joint.
-    unrestricted = np.all(aa == -bb, axis=1)
-    nonzero = bb != 0.0
-    c, d = aa * np.sign(bb), np.abs(bb)
+    unrestricted = np.all(a == -b, axis=1)
+    nonzero = b != 0.0
+    c, d = a * np.sign(b), np.abs(b)
     maximum = np.maximum(np.max(np.abs(c), axis=1), np.max(d, axis=1))
     minimum = np.minimum(
         np.min(np.where(c != 0.0, np.abs(c), np.inf), axis=1),
@@ -551,8 +566,8 @@ def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
         def pair_cap(first, second):
             left, right = np.minimum(first, second), np.maximum(first, second)
-            ai, aj = aa[indices, left], aa[indices, right]
-            bi, bj = bb[indices, left], bb[indices, right]
+            ai, aj = a[indices, left], a[indices, right]
+            bi, bj = b[indices, left], b[indices, right]
             determinant = np.abs(ai * bj - bi * aj)
             return np.divide(
                 np.abs(bi) + np.abs(bj),
@@ -642,19 +657,19 @@ def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         for offset in range(0, columns.size, chunk):
             rows = selected_rows[offset : offset + chunk]
             selected = columns[offset : offset + chunk]
-            selected_a = aa[rows, selected, None]
-            selected_b = bb[rows, selected, None]
+            selected_a = a[rows, selected, None]
+            selected_b = b[rows, selected, None]
             # Multiplication is commutative, and reversing the subtraction
             # changes only its sign. The absolute determinant and positive
             # sum therefore retain the complete pair formula's bits.
-            determinant = aa[rows]
-            product = bb[rows]
+            determinant = a[rows]
+            product = b[rows]
             determinant *= selected_b
             product *= selected_a
             determinant -= product
             del product
             np.abs(determinant, out=determinant)
-            bound = bb[rows]
+            bound = b[rows]
             valid = (bound != 0.0) & (selected_b != 0.0) & (determinant > 0.0)
             np.abs(bound, out=bound)
             bound += np.abs(selected_b)
@@ -666,13 +681,17 @@ def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         eligible[indices[accepted]] = True
     eligible |= unrestricted
     if np.all(~eligible):
-        return _pair_projection_caps(a, b)
+        return _pair_projection_caps(a, b, inverse_cap)
     if np.any(~eligible):
-        result[~eligible] = _pair_projection_caps(a[~eligible], b[~eligible])
+        result[~eligible] = _pair_projection_caps(
+            a[~eligible], b[~eligible], inverse_cap[~eligible]
+        )
     if np.any(eligible):
         result[eligible] = np.minimum(
             result[eligible],
-            _velocity_projection_caps(aa[eligible], bb[eligible], b[eligible, -1:]),
+            _velocity_projection_caps(
+                a[eligible], b[eligible], inverse_cap[eligible, None]
+            ),
         )
     return result
 
@@ -991,7 +1010,7 @@ class ToppraTrajectory:
 
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         # A stationary axis contributes only 0 <= 1. Omit it before forming
         # the interval arrays, keeping the full geometry for sampling and
         # physical verification. Slice a constant derivative before gathering.
@@ -1124,14 +1143,14 @@ class ToppraTrajectory:
                     divisors=(max_velocity[overflowed],),
                 )
         del derivative
-        a, b = self._assemble_constraints(
+        a, b, inverse_cap = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
         )
-        return a, b, self._boundary_velocity_caps(q_s, solver_velocity)
+        return a, b, inverse_cap, self._boundary_velocity_caps(q_s, solver_velocity)
 
     def _range_safe_interval_coefficients(
         self, ds: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         # Choose a binary speed unit from conservative logarithmic bounds.
         # Form each normalized term with its complete scale/limit/interval
         # ratio, even when the corresponding physical coefficient overflows.
@@ -1206,13 +1225,13 @@ class ToppraTrajectory:
         )
         endpoints = normalized_velocity[[0, -1], [0, -1]]
         inverse = np.max(endpoints**2, axis=1)
-        caps = np.divide(
+        boundary_caps = np.divide(
             1.0, inverse, out=np.full_like(inverse, np.inf), where=inverse > 0.0
         )
-        a, b = self._assemble_constraints(
+        a, b, inverse_cap = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
         )
-        return a, b, caps
+        return a, b, inverse_cap, boundary_caps
 
     @staticmethod
     def _inverse_velocity_caps(normalized_velocity: np.ndarray) -> np.ndarray:
@@ -1238,23 +1257,24 @@ class ToppraTrajectory:
         acceleration_x: np.ndarray,
         acceleration_y: np.ndarray,
         normalized_velocity: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Store one |a*x + b*y| <= 1 strip per control and joint.
+
+        The squared speeds also satisfy inverse_cap * max(x, y) <= 1.
+        Orient each strip toward positive b, or positive a when b is zero,
+        so each solver pass knows which side limits its next step.
+        """
         inverse_cap = self._inverse_velocity_caps(normalized_velocity)
         # Such a bound cannot restrict any finite squared speed. Dropping it
         # also avoids overflowing redundant projection and reciprocal caps.
         inverse_cap[inverse_cap < _MIN_INVERSE_CAP] = 0.0
         count = acceleration_x.shape[0]
-        # Fill the negative half directly in its final storage. A straight
-        # path broadcasts one velocity cap across all interval lengths.
-        width = acceleration_x.shape[1] * acceleration_x.shape[2]
-        a = np.empty((count, 2 * width + 2))
-        b = np.empty_like(a)
-        for matrix, controls in ((a, acceleration_x), (b, acceleration_y)):
-            matrix[:, :width] = controls.reshape(count, width)
-            np.negative(matrix[:, :width], out=matrix[:, width:-2])
-        a[:, -2], a[:, -1] = inverse_cap, 0.0
-        b[:, -2], b[:, -1] = 0.0, inverse_cap
-        return a, b
+        a = acceleration_x.reshape(count, -1)
+        b = acceleration_y.reshape(count, -1)
+        np.negative(a, where=b < 0.0, out=a)
+        np.abs(a, where=b == 0.0, out=a)
+        np.abs(b, out=b)
+        return a, b, inverse_cap
 
     def _compute(
         self,
@@ -1262,7 +1282,7 @@ class ToppraTrajectory:
         end_velocity: float,
         derivatives: tuple[np.ndarray, np.ndarray],
     ) -> ToppraResult:
-        a, b, caps = self._interval_coefficients(*derivatives)
+        a, b, inverse_cap, boundary_caps = self._interval_coefficients(*derivatives)
         with np.errstate(over="ignore", under="ignore"):
             normalized_start = start_velocity / self._speed_scale
             normalized_end = end_velocity / self._speed_scale
@@ -1273,28 +1293,28 @@ class ToppraTrajectory:
             end_velocity > 0.0 and end_x == 0.0
         ):
             raise ValueError("boundary path velocity is not representable")
-        if start_x > caps[0] + 1e-10 * max(start_x, caps[0]) or end_x > caps[
-            -1
-        ] + 1e-10 * max(end_x, caps[-1]):
+        start_cap, end_cap = boundary_caps
+        if start_x > start_cap + 1e-10 * max(
+            start_x, start_cap
+        ) or end_x > end_cap + 1e-10 * max(end_x, end_cap):
             raise ValueError("boundary path velocity violates joint velocity limits")
         if self.waypoints.shape[0] == 2:
-            x = self._solve_linear(a, b, start_x, end_x)
+            x = self._solve_linear(a, b, inverse_cap, start_x, end_x)
         else:
-            projected = _projection_caps(a, b)
-            x = self._solve_intervals(a, b, projected, start_x, end_x)
+            projected = _projection_caps(a, b, inverse_cap)
+            x = self._solve_intervals(a, b, inverse_cap, projected, start_x, end_x)
             del projected
         ds = np.diff(self._grid)
-        conditioned = self._validate_speed_profile(a, b, x)
+        conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
+        # Only the velocity cap is needed for any physical-unit repair.
+        del a, b
         # A nearby stationary derivative can hide cancellation even when
         # the half-plane products themselves stay small.
         narrow = np.flatnonzero(ds < 1e-7)
         if narrow.size:
             conditioned = np.union1d(conditioned, narrow)
         if conditioned.size:
-            x = self._repair_roundoff_profile(a, b, x, conditioned, derivatives)
-        # The immutable result owns its arrays; release large solver matrices
-        # before constructing that snapshot and its validation scratch.
-        del a, b, caps
+            x = self._repair_roundoff_profile(inverse_cap, x, conditioned, derivatives)
         u = np.diff(x) / (2.0 * ds)
         speeds = np.sqrt(np.maximum(x, 0.0))
         # A subnormal squared speed can lose significant digits on the
@@ -1317,23 +1337,26 @@ class ToppraTrajectory:
         return ToppraResult(self._grid, speeds, u, times, float(times[-1]))
 
     def _solve_linear(
-        self, a: np.ndarray, b: np.ndarray, start_x: float, end_x: float
+        self,
+        a: np.ndarray,
+        b: np.ndarray,
+        inverse_cap: np.ndarray,
+        start_x: float,
+        end_x: float,
     ) -> np.ndarray:
         # A two-waypoint natural spline has constant first derivatives and
         # zero second derivatives. Its acceleration strips bound only the
         # difference of adjacent squared speeds; prefix/suffix budgets give
         # the same reachable envelope without quadratic LP elimination.
-        if not np.isfinite(a).all() or not np.isfinite(b).all():
-            raise ValueError("path speed constraints must be finite")
-        coefficient = a[:, 0]
+        _check_finite_constraints(a, b, inverse_cap)
+        coefficient = b[:, 0]
         change = np.divide(
             1.0,
             coefficient,
             out=np.full_like(coefficient, np.inf),
             where=coefficient > 0,
         )
-        inverse_cap = a[0, -2]
-        cap = 1.0 / inverse_cap if inverse_cap > 0.0 else np.inf
+        cap = 1.0 / inverse_cap[0] if inverse_cap[0] > 0.0 else np.inf
         if end_x > cap + 1e-10 * max(end_x, cap):
             raise ValueError("boundary path velocity violates joint velocity limits")
         # An increment above the velocity cap cannot limit a feasible profile.
@@ -1353,9 +1376,12 @@ class ToppraTrajectory:
 
     @staticmethod
     def _validate_speed_profile(
-        a: np.ndarray, b: np.ndarray, x: np.ndarray
+        a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray, x: np.ndarray
     ) -> np.ndarray:
-        """Check half-planes and return rows needing a physical-unit check."""
+        """Check interval limits and return rows needing a physical-unit check."""
+        speed = inverse_cap * np.maximum(x[:-1], x[1:])
+        if np.any(speed - 1.0 > 1e-10 * np.maximum(1.0, speed)):
+            raise RuntimeError("TOPPRA forward pass violates interval constraints")
         conditioned = []
         violated = None
         chunk = max(1, (1 << 14) // a.shape[1])
@@ -1364,12 +1390,9 @@ class ToppraTrajectory:
             left = a[begin:end] * x[begin:end, None]
             right = b[begin:end] * x[begin + 1 : end + 1, None]
             tolerance = 1e-10 * np.maximum(1.0, np.maximum(np.abs(left), np.abs(right)))
-            if np.any(left + right - 1.0 > tolerance):
-                failures = left + right - 1.0 > tolerance
-                if np.any(failures[:, -2:]):
-                    raise RuntimeError(
-                        "TOPPRA forward pass violates interval constraints"
-                    )
+            residual = np.abs(left + right) - 1.0
+            if np.any(residual > tolerance):
+                failures = residual > tolerance
                 if violated is None:
                     violated = []
                 violated.append(begin + np.flatnonzero(np.any(failures, axis=1)))
@@ -1499,8 +1522,7 @@ class ToppraTrajectory:
 
     def _repair_roundoff_profile(
         self,
-        a: np.ndarray,
-        b: np.ndarray,
+        inverse_cap: np.ndarray,
         x: np.ndarray,
         conditioned: np.ndarray,
         derivatives: tuple[np.ndarray, np.ndarray],
@@ -1529,7 +1551,7 @@ class ToppraTrajectory:
             # Acceleration is certified in physical units. Its cancellation-
             # sensitive half-plane residual must not reject a physical repair.
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                velocity = np.maximum(a[:, -2] * trial[:-1], b[:, -1] * trial[1:])
+                velocity = inverse_cap * np.maximum(trial[:-1], trial[1:])
             return np.isfinite(velocity).all() and np.all(velocity <= 1.0 + 1e-10)
 
         def certify(trial, *, need_peak=True):
@@ -1673,26 +1695,35 @@ class ToppraTrajectory:
     def _solve_intervals(
         a: np.ndarray,
         b: np.ndarray,
+        inverse_cap: np.ndarray,
         projected: np.ndarray,
         start_x: float,
         end_x: float,
     ) -> np.ndarray:
-        lower, upper = _controllable_bounds(a, b, projected, end_x)
+        lower, upper = _controllable_bounds(a, b, inverse_cap, projected, end_x)
         start_min = 0.0 if lower is None else lower[0]
         tolerance = 1e-12 * max(start_x, start_min, upper[0])
         if start_x < start_min - tolerance or start_x > upper[0] + tolerance:
             raise ValueError("start velocity cannot reach the requested end velocity")
 
-        positive = b > 0.0
-        max_stop_a = np.where(positive, a, 0.0).max(axis=1, initial=0.0)
-        forward_a, forward_b, offsets = _pack_constraints(a, b, positive)
-        del positive
-        # Evaluate all transitions from the backward envelope together.
-        # A step starting below it, or near a projected stop, uses the
-        # same calculation with the actual speed in the greedy pass.
-        from_upper = _limits_at_caps(
-            forward_a, forward_b, offsets, upper[:-1], forward=True
+        # Apply the same rounding to the independent upper bound on y
+        # as to every strip with a zero x coefficient. Keep the unrounded
+        # controllable limit for detecting exact stops.
+        reachable_caps = np.divide(
+            1.0 + 8.0 * np.finfo(float).eps,
+            inverse_cap,
+            out=np.full_like(inverse_cap, np.inf),
+            where=inverse_cap > 0.0,
         )
+        np.minimum(upper[1:], reachable_caps, out=reachable_caps)
+        positive = b > 0.0
+        all_positive = positive.all(axis=1)
+        if all_positive.all():
+            positive = None
+            max_stop_a = a.max(axis=1, initial=0.0)
+        else:
+            max_stop_a = a.max(axis=1, where=positive, initial=0.0)
+        from_upper = _limits_at_caps(a, b, positive, upper[:-1], forward=True)
         x = np.empty_like(upper)
         x[0] = start_x
         at_upper = start_x == upper[0]
@@ -1702,16 +1733,19 @@ class ToppraTrajectory:
             lo = 0.0 if lower is None else lower[index + 1]
             stop = lo == 0.0 and max_stop_a[index] * x[index] >= stop_threshold
             if at_upper and not stop:
-                reachable = min(hi, from_upper[index])
+                reachable = min(reachable_caps[index], from_upper[index])
             else:
-                columns = slice(offsets[index], offsets[index + 1])
-                limits = _forward_limits(
-                    forward_a[columns],
-                    forward_b[columns],
-                    x[index],
-                    hi if stop else None,
+                mask = None if all_positive[index] else positive[index]
+                reachable = min(
+                    reachable_caps[index],
+                    _forward_limits(
+                        a[index],
+                        b[index],
+                        x[index],
+                        hi if stop else None,
+                        mask,
+                    ),
                 )
-                reachable = min(hi, float(limits.min(initial=np.inf)))
             x[index + 1] = max(lo, reachable)
             at_upper = x[index + 1] == hi
             if lower is not None:
@@ -1719,8 +1753,7 @@ class ToppraTrajectory:
                 # for the remaining feasibility checks in the same buffer.
                 upper[index + 1] = reachable
         if lower is not None:
-            del forward_a, forward_b
-            _check_forward_bounds(a, b, x[:-1], lower[1:], upper[1:])
+            _check_forward_bounds(a, b, inverse_cap, x[:-1], lower[1:], upper[1:])
         return x
 
     def sample(

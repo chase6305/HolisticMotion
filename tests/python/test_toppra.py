@@ -419,7 +419,9 @@ def test_numpy_projection_matches_general_half_plane_elimination(
     a = np.concatenate((aa, -aa, velocity_cap, np.zeros_like(velocity_cap)), axis=1)
     b = np.concatenate((bb, -bb, np.zeros_like(velocity_cap), velocity_cap), axis=1)
     expected = np.array([projection_cap(left, right) for left, right in zip(a, b)])
-    np.testing.assert_allclose(_projection_caps(a, b), expected, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(
+        _projection_caps(aa, bb, velocity_cap[:, 0]), expected, rtol=1e-12, atol=0.0
+    )
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
@@ -430,7 +432,7 @@ def test_numpy_projection_rejects_nonfinite_half_planes(invalid):
     b = a.copy()
     a[1, 0] = invalid
     with pytest.raises(ValueError, match="constraints must be finite"):
-        _projection_caps(a, b)
+        _projection_caps(a, b, np.ones(2))
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
