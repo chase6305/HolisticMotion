@@ -225,6 +225,26 @@ def test_exact_stop_invalidates_the_next_predicted_transition(end_x):
     np.testing.assert_array_equal(actual, solve_intervals(*args))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("end_x", [0.0, 0.03125])
+def test_long_ramps_correct_changed_active_strips(reverse, end_x):
+    # The last strip is tightest at rest. As the squared speed builds,
+    # the other strips take over. Remove the last y coefficient periodically
+    # to force additional switches, including at the first interval.
+    b = np.tile([250.0, 400.0, 450.0], (529, 1))
+    a = -b + [1.5, 1.0, 0.95]
+    if reverse:
+        a, b = -b, -a
+    a[::7, -1] = 0.25
+    b[::7, -1] = 0.0
+    inverse_cap = np.full(len(a), 0.1)
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 0.125, end_x
+    np.testing.assert_array_equal(
+        ToppraTrajectory._solve_intervals(*args), solve_intervals(*args)
+    )
+
+
 def test_an_infinite_cap_match_does_not_make_the_node_feasible():
     a = -np.ones((6, 1))
     a[[1, 3]] = 0.0

@@ -326,12 +326,84 @@ def _forward_limits(a, b, x, stop_cap, valid):
     return _transition_limits(rhs, b, valid)
 
 
-def _limits_at_caps(a, b, valid, caps, *, forward):
-    """Evaluate independent transitions assuming the neighboring cap is attained."""
-    result = np.empty(len(caps))
+def _predict_ramp(a, b, caps, start, *, forward):
+    """Predict the squared speeds on a long acceleration or braking ramp.
+
+    These guesses only select inputs for a batch of full strip evaluations.
+    A wrong choice of active strip costs a sequential correction, just like
+    a missed cap. It cannot change a speed or make a constraint inactive.
+    """
+    # On fine grids a is often close to -b. Approximate the squared-speed
+    # change by the bound on a step from rest. On short ramps it costs
+    # less to correct missed caps than to build another prediction.
+    minimum_steps = 32
+    if len(caps) < minimum_steps or not (
+        a.dtype == b.dtype == caps.dtype == np.float64
+    ):
+        return caps
+    # In either direction, visit rows starting at the known speed.
+    left, right, high = (a, b, caps) if forward else (b[::-1], a[::-1], caps[::-1])
+    initial = float(right[0].max() if forward else -right[0].min())
+    if initial <= 0.0 or initial * (float(high[0]) - float(start)) < minimum_steps:
+        return caps
+
+    # Only estimates are computed here. An unbounded step or an overflow
+    # ends the initial ramp. The caller checks all actual intersections.
+    with np.errstate(all="ignore"):
+        scale = right.max(axis=1) if forward else -right.min(axis=1)
+        predictions = np.full(len(high) + 1, np.inf)
+        predictions[0] = start
+        np.divide(1.0, scale, out=predictions[1:], where=scale > 0.0)
+        np.cumsum(predictions, out=predictions)
+        reached = predictions[1:] >= high
+        count = int(reached.argmax()) + 1 if reached.any() else len(high)
+        if count < minimum_steps:
+            return caps
+        predictions[count + 1 :] = high[count:]
+        del scale, reached
+
+        # Select a strip at each estimated input, propagate its scalar
+        # bound and refine once. The forward bound also includes rounding.
+        # Memory views keep this scalar recurrence in Python floats.
+        sign = 1.0 if forward else -1.0
+        rounding = float(_TRANSITION_ROUNDOFF)
+        values = memoryview(predictions)
+        for block in _interval_blocks(count, a.shape[1]):
+            divisor = right[block]
+            invalid = divisor <= 0.0 if forward else divisor >= 0.0
+            rows = np.arange(block.start, block.stop)
+            limits = memoryview(high[block])
+            for _ in range(2):
+                bounds = left[block] * predictions[block, None]
+                np.subtract(sign, bounds, out=bounds)
+                np.divide(bounds, divisor, out=bounds, where=~invalid)
+                bounds[invalid] = np.inf
+                active = bounds.argmin(axis=1)
+                del bounds
+                p = memoryview(left[rows, active])
+                q = memoryview(right[rows, active])
+                value = values[block.start]
+                for i, (input_coef, output_coef, cap) in enumerate(
+                    zip(p, q, limits), block.start + 1
+                ):
+                    if sign * output_coef > 0.0:
+                        product = input_coef * value
+                        rhs = sign - product
+                        if forward:
+                            rhs += rounding * max(1.0, abs(product))
+                        bound = rhs / output_coef
+                        if bound < cap:
+                            cap = max(0.0, bound)
+                    values[i] = value = cap
+    return predictions[1:] if forward else predictions[:0:-1]
+
+
+def _predicted_limits(a, b, valid, inputs, *, forward):
+    """Evaluate all strips at the predicted inputs in bounded batches."""
+    result = np.empty(len(inputs))
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        for rows in _interval_blocks(len(caps), a.shape[1]):
-            values = caps[rows, None]
+        for rows in _interval_blocks(len(inputs), a.shape[1]):
+            values = inputs[rows, None]
             mask = None if valid is None else valid[rows]
             if forward:
                 result[rows] = _forward_limits(a[rows], b[rows], values, None, mask)
@@ -396,19 +468,19 @@ def _controllable_bounds(
         return lower, upper
     if all_coupled.all():
         coupled = None
-    upper[:prefix] = caps
-    bounds = _limits_at_caps(a, b, coupled, upper[1 : prefix + 1], forward=False)
+    guess = _predict_ramp(a, b, caps, upper[prefix], forward=False)
+    upper[:prefix] = guess
+    bounds = _predicted_limits(a, b, coupled, upper[1 : prefix + 1], forward=False)
     np.minimum(caps, bounds, out=upper[:prefix])
-    # Start with the known boundary. A row that takes its successor
-    # at the predicted cap and also hits its own finite cap needs no
-    # further work. After a miss, propagate the corrected value until
-    # a row hits its cap again.
-    matched = (upper[:prefix] == caps) & np.isfinite(caps) & (caps >= 0.0)
-    at_cap = True
+    # Start at the known boundary. Only reuse a row if its successor
+    # matched the prediction exactly. After a miss, propagate corrected
+    # values until a row reaches its own prediction again.
+    matched = (upper[:prefix] == guess) & np.isfinite(guess) & (guess >= 0.0)
+    input_matches = True
     for index in range(prefix - 1, -1, -1):
-        if at_cap and matched[index]:
+        if input_matches and matched[index]:
             continue
-        if at_cap:
+        if input_matches:
             value = upper[index]
         else:
             mask = None if all_coupled[index] else coupled[index]
@@ -419,7 +491,7 @@ def _controllable_bounds(
             upper[index] = value
         if not isfinite(value) or value < 0.0:
             raise ValueError(f"path is infeasible near gridpoint {index}")
-        at_cap = value == caps[index]
+        input_matches = value == guess[index]
     return lower, upper
 
 
@@ -1840,13 +1912,13 @@ class ToppraTrajectory:
             max_stop_a = a.max(axis=1, where=positive, initial=0.0)
 
         # At a node the incoming velocity limit may be tighter than its
-        # backward cap. Use the smaller one to predict the next step and
-        # the prescribed initial speed for the first step.
+        # backward cap. Use the tighter limit after the initial ramp.
         x = np.empty_like(upper)
         x[0] = start_x
-        x[1:] = reachable_caps
+        guess = _predict_ramp(a, b, reachable_caps, start_x, forward=True)
+        x[1:] = guess
         floor = 0.0 if lower is None else lower[1:]
-        reachable = _limits_at_caps(a, b, positive, x[:-1], forward=True)
+        reachable = _predicted_limits(a, b, positive, x[:-1], forward=True)
         stop_threshold = 1.0 - _TRANSITION_ROUNDOFF
         with np.errstate(over="ignore", under="ignore"):
             stops = (floor == 0.0) & (max_stop_a * x[:-1] >= stop_threshold)
@@ -1857,11 +1929,11 @@ class ToppraTrajectory:
 
         # Only reuse a batch result on an exact input match. Recompute
         # possible stops with the original, unrounded successor cap.
-        matched = x[1:] == reachable_caps
-        at_cap = True
+        matched = x[1:] == guess
+        input_matches = True
         for index in range(len(a)):
-            if at_cap and not stops[index]:
-                at_cap = matched[index]
+            if input_matches and not stops[index]:
+                input_matches = matched[index]
                 continue
             lo = 0.0 if lower is None else lower[index + 1]
             stop = lo == 0.0 and max_stop_a[index] * x[index] >= stop_threshold
@@ -1871,7 +1943,7 @@ class ToppraTrajectory:
             )
             reachable[index] = min(reachable_caps[index], value)
             x[index + 1] = max(lo, reachable[index])
-            at_cap = x[index + 1] == reachable_caps[index]
+            input_matches = x[index + 1] == guess[index]
         if lower is not None:
             _check_forward_bounds(a, b, inverse_cap, x[:-1], lower[1:], reachable)
         return x

@@ -339,12 +339,14 @@ If all acceleration strips have slack for every pair of speeds allowed by
 the velocity limits, NumPy can intersect adjacent velocity caps directly.
 It still checks the resulting profile on every interval.
 
-In the interval solve, NumPy batches transitions at neighboring speed caps.
-The forward pass starts with the prescribed speed. For later steps it
-predicts the smaller of the backward cap and the preceding interval's
-velocity limit. Both passes reuse a transition only when its input matches
-exactly. The solver recalculates changed inputs and possible stops, then
-checks all interval half-planes across the whole path.
+NumPy predicts each node's speed to evaluate many transitions together.
+The forward pass starts with the prescribed speed. At later nodes it uses
+the smaller of the backward cap and the preceding interval's velocity
+limit. On long acceleration or braking ramps it can refine the predictions
+by following one estimated limiting strip per interval. Both passes evaluate
+all strips and reuse a transition only when its input matches exactly.
+The solver recalculates changed inputs and possible stops, then checks all
+interval half-planes across the whole path.
 
 Joints with identical coordinates at every waypoint still have their
 limits validated and appear in every sample. They contribute no timing
