@@ -105,3 +105,19 @@ def test_moving_boundary_checks_forward_feasibility_on_the_rest_prefix():
     for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
         with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
             solve(a, b, projected, 1.0 + 5e-13, 0.25)
+
+
+def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
+    # The small negative y coefficient magnifies a tolerable discrepancy in x.
+    # A greedy upper-bound step alone would accept the prescribed end speed.
+    from holistic_motion.trajectory.toppra import _projection_caps
+
+    a = np.array([[1.0, -1.0, 0.5, 0.0]])
+    b = np.array([[-1e-4, 1e-4, 0.0, 0.5]])
+    projected = _projection_caps(a, b)
+    end = 0.25
+    start = 1.0 + 1e-4 * end
+    for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
+        np.testing.assert_array_equal(solve(a, b, projected, start, end), [start, end])
+        with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
+            solve(a, b, projected, start + 5e-13, end)

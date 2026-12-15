@@ -270,6 +270,33 @@ def _controllable_bounds(
     return lower, upper
 
 
+def _check_forward_bounds(a, b, x, lower, reachable):
+    """Check the other side of each moving-boundary forward intersection."""
+
+    # A nonpositive b can rule out a step but never reduces its maximum y.
+    # Once all maxima are known these checks are independent across rows.
+    # Test the raw maximum before clamping y to the successor floor.
+    chunk = max(1, (1 << 14) // a.shape[1])
+    for begin in range(0, len(a), chunk):
+        rows = slice(begin, begin + chunk)
+        product = a[rows] * x[rows, None]
+        rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(product))
+        rhs = (1.0 - product) + rounding
+        bb = b[rows]
+        failed = ((bb == 0.0) & (rhs < -1e-12)).any(axis=1)
+        # A rounded stop sets a nonnegative rhs to zero only when the
+        # successor floor is zero. For b < 0 neither value raises that floor.
+        negative = bb < 0.0
+        np.divide(rhs, bb, out=rhs, where=negative)
+        rhs[~negative] = -np.inf
+        lo = np.maximum(lower[rows], rhs.max(axis=1))
+        hi = reachable[rows]
+        failed |= lo > hi + 1e-12 * np.maximum(np.abs(lo), np.abs(hi))
+        if failed.any():
+            index = begin + int(np.argmax(failed))
+            raise RuntimeError(f"TOPPRA forward pass failed at gridpoint {index}")
+
+
 def _velocity_projection_caps(aa, bb, velocity):
     # Only the negative-y side of a strip can pair with the velocity cap
     # on y, and only a positive coefficient of x constrains its maximum.
@@ -1475,21 +1502,16 @@ class ToppraTrajectory:
 
         positive = b > 0.0
         max_stop_a = np.where(positive, a, 0.0).max(axis=1, initial=0.0)
-        if lower is None:
-            forward_a, forward_b, offsets = _pack_constraints(a, b, positive)
+        forward_a, forward_b, offsets = _pack_constraints(a, b, positive)
         del positive
         x = np.empty_like(upper)
         x[0] = start_x
         rounding_eps = 8.0 * np.finfo(float).eps
         for index in range(len(a)):
             hi = upper[index + 1]
-            if lower is None:
-                begin, end = offsets[index], offsets[index + 1]
-                aa, bb = forward_a[begin:end], forward_b[begin:end]
-                lo = 0.0
-            else:
-                aa, bb = a[index], b[index]
-                lo = lower[index + 1]
+            lo = 0.0 if lower is None else lower[index + 1]
+            begin, end = offsets[index], offsets[index + 1]
+            aa, bb = forward_a[begin:end], forward_b[begin:end]
             product = aa * x[index]
             # Apply rounding before division so a tiny coefficient cannot
             # amplify a dimensionless residual at a projected boundary.
@@ -1501,17 +1523,14 @@ class ToppraTrajectory:
             if lo == 0.0 and max_stop_a[index] * x[index] >= 1.0 - rounding_eps:
                 stop = (np.abs(residual) <= rounding) & (np.abs(bb) * hi > rounding)
                 rhs[stop] = 0.0
-            if lower is None:
-                reachable = min(hi, float((rhs / bb).min(initial=np.inf)))
-            else:
-                # Preserve both forward feasibility checks for a moving
-                # terminal boundary, including on the zero-lower-bound prefix.
-                minimum, reachable = _intersect_bounds(bb, rhs, lo, hi)
-                if minimum > reachable + 1e-12 * max(abs(minimum), abs(reachable)):
-                    raise RuntimeError(
-                        f"TOPPRA forward pass failed at gridpoint {index}"
-                    )
+            reachable = min(hi, float((rhs / bb).min(initial=np.inf)))
             x[index + 1] = max(lo, reachable)
+            if lower is not None:
+                # The backward cap is consumed. Keep the unclamped maximum
+                # for the remaining feasibility checks in the same buffer.
+                upper[index + 1] = reachable
+        if lower is not None:
+            _check_forward_bounds(a, b, x[:-1], lower[1:], upper[1:])
         return x
 
     def sample(
