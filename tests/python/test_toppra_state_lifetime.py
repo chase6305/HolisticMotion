@@ -62,6 +62,17 @@ def test_numpy_result_duration_is_an_owned_scalar():
     assert result.duration == result.times[-1]
 
 
+def _assert_arrays_released(references):
+    # PyPy can finalize a native NumPy view and its backing array in
+    # different collections. Allow for chains of slices and broadcasts.
+    assert references
+    for _ in range(6):
+        gc.collect()
+        if all(reference() is None for reference in references):
+            return
+    pytest.fail("construction arrays are still reachable")
+
+
 @pytest.mark.parametrize("grid_size", [64, 2048])
 @pytest.mark.parametrize("linear", [False, True])
 def test_numpy_grid_positions_are_released_before_constraint_construction(
@@ -77,11 +88,7 @@ def test_numpy_grid_positions_are_released_before_constraint_construction(
         return values
 
     def compute_after_release(trajectory, *args):
-        assert positions
-        # PyPy may need a second collection to release extension-backed arrays.
-        gc.collect()
-        gc.collect()
-        assert all(reference() is None for reference, _ in positions)
+        _assert_arrays_released([reference for reference, _ in positions])
         return compute(trajectory, *args)
 
     monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_positions)
@@ -123,11 +130,10 @@ def test_numpy_sampling_releases_grid_derivatives(monkeypatch, count, clock):
         end_path_velocity=0.001 * clock,
         grid_size=257,
     )
-    gc.collect()
-    gc.collect()
-    assert derivatives and all(reference() is None for reference in derivatives)
     result = trajectory.result
-    assert all(grid() is None or grid() is result.gridpoints for grid in grids)
+    temporary_grids = [grid for grid in grids if grid() is not result.gridpoints]
+    assert derivatives
+    _assert_arrays_released(derivatives + temporary_grids)
     position, velocity, acceleration = trajectory.sample(result.times)
     np.testing.assert_allclose(position[[0, -1]], points[[0, -1]], atol=1e-12)
     assert np.max(np.abs(velocity) / clock) <= 1.0 + 1e-9
