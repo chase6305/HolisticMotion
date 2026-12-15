@@ -135,16 +135,21 @@ class _NaturalCubicPath:
             second = second * self._coefficient_scale
         return position, first, second
 
-    def _evaluate(self, value: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _evaluate(
+        self, value: np.ndarray, *, position=None, second=None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Keep large-coordinate derivatives normalized until needed."""
 
         index, delta = self._segments(value)
-        a = self.a[index]
         coefficients = self._normalized_coefficients
         if coefficients is None:
             coefficients = (self.b, self.c, self.d)
-        b, c, d = (block[index] for block in coefficients)
-        if a.size == 1:
+        # Segment indices are already in range. Non-raising take can fill
+        # an output slice directly without buffering a second copy.
+        a = self.a.take(index, axis=0, mode="clip", out=position)
+        b, c = (block.take(index, axis=0, mode="clip") for block in coefficients[:2])
+        d = coefficients[2].take(index, axis=0, mode="clip", out=second)
+        if a.size == 1 and position is None and second is None:
             # Keep the short expression path for a single scalar sample.
             correction = delta * (b + delta * (c + delta * d))
             if self._coefficient_scale is not None:
@@ -155,8 +160,8 @@ class _NaturalCubicPath:
             del b
             second = 2.0 * c + 6.0 * delta * d
             return position, first, second
-        # Advanced indexing above owns all four coefficient buffers.
-        # Horner steps retain their grouping while reusing that scratch.
+        # Horner steps retain their grouping while reusing the gathered
+        # coefficients. None of these buffers aliases the spline.
         correction = delta * d
         correction += c
         correction *= delta
@@ -178,11 +183,9 @@ class _NaturalCubicPath:
 
     def _segments(self, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         query = np.asarray(value, dtype=float).reshape(-1)
-        index = np.clip(
-            np.searchsorted(self.grid, query, side="right") - 1,
-            0,
-            self.grid.size - 2,
-        )
+        # Only interior knots separate segments. Searching them directly
+        # also assigns extrapolated values to the first or last segment.
+        index = self.grid[1:-1].searchsorted(query, side="right")
         delta = (query - self.grid[index])[:, None]
         return index, delta
 
@@ -1607,74 +1610,108 @@ class ToppraTrajectory:
         query = real_array(times, name="sample times").reshape(-1)
         if not np.isfinite(query).all():
             raise ValueError("sample times must be finite")
+        # Budget one row of joint data plus position, speed and acceleration
+        # along the path. Write large batches directly into the final arrays.
+        chunk = max(1, (1 << 16) // (self.dof + 3))
+        if query.size <= chunk:
+            return self._sample_block(query)
+        shape = (query.size, self.dof)
+        q, velocity, acceleration = np.empty(shape), np.empty(shape), np.empty(shape)
+        for begin in range(0, query.size, chunk):
+            rows = slice(begin, begin + chunk)
+            self._sample_block(
+                query[rows], (q[rows], velocity[rows], acceleration[rows])
+            )
+        return q, velocity, acceleration
+
+    def _sample_block(
+        self, query: np.ndarray, out=(None, None, None)
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        q, velocity, acceleration = out
         elapsed = np.clip(query, 0.0, self.duration)
         # Use the prescribed speed at the terminal node. Reintegrating the
         # last interval can lose a small end speed to cancellation. Only
         # acceleration needs to fall back to the preceding interval.
-        node = np.searchsorted(self.result.times, elapsed, side="right") - 1
-        segment = np.minimum(node, len(self.result.path_accelerations) - 1)
+        node = self.result.times[1:].searchsorted(elapsed, side="right")
         elapsed -= self.result.times[node]
+        start = self._grid[node]
         if self._speed_scale != 1.0:
             elapsed *= self._speed_scale
             speed = self._normalized_speeds[node]
-            accel = self._normalized_u[segment]
+            accelerations = self._normalized_u
         else:
             speed = self.result.path_speeds[node]
-            accel = self.result.path_accelerations[segment]
-        start = self._grid[node]
+            accelerations = self.result.path_accelerations
+        terminal = node == self._grid.size - 1
+        np.minimum(node, len(accelerations) - 1, out=node)
+        accel = accelerations[node]
         s = start + speed * elapsed + 0.5 * accel * elapsed**2
-        np.clip(s, start, self._grid[segment + 1], out=s)
+        np.clip(s, start, self._grid[node + 1], out=s)
         speed += accel * elapsed
         np.maximum(0.0, speed, out=speed)
-        q, q_s, q_ss = self._path_model._evaluate(s)
+        del start, elapsed, node
+
+        coordinate_scale = self._path_model._coefficient_scale
+        if coordinate_scale is None and self._normalized_acceleration_constraints:
+            # Restore speed units first when large physical derivatives
+            # cannot be multiplied by the normalized speeds safely.
+            speed *= self._speed_scale
+            accel *= self._speed_scale
+            accel *= self._speed_scale
+        if self.waypoints.shape[0] == 2:
+            # An affine path has a single slope vector and no curvature.
+            # Broadcast that vector directly into the three output arrays.
+            slope = self._path_model.b
+            if coordinate_scale is not None:
+                slope = self._path_model._normalized_coefficients[0]
+            # Preserve the signed zeros from adding the zero curvature
+            # terms of the general spline.
+            slope = slope + 0.0
+            q = np.multiply(s[:, None], slope, out=q)
+            if coordinate_scale is not None:
+                q *= coordinate_scale
+            q += self.waypoints[0]
+            velocity = np.multiply(slope, speed[:, None], out=velocity)
+            acceleration = np.multiply(slope, accel[:, None], out=acceleration)
+            acceleration += 0.0
+        else:
+            # Both derivative buffers belong to this query. The first
+            # derivative can be reused after computing velocity.
+            q, first, acceleration = self._path_model._evaluate(
+                s, position=q, second=acceleration
+            )
+            velocity = np.multiply(first, speed[:, None], out=velocity)
+            if coordinate_scale is None:
+                acceleration *= speed[:, None] ** 2
+            else:
+                acceleration *= speed[:, None]
+                acceleration *= speed[:, None]
+            first *= accel[:, None]
+            acceleration += first
+            del first
         # Adding a rounded spline difference to a large offset can erase
         # the final coordinate even at the exact endpoint.
-        q[node == self._grid.size - 1] = self.waypoints[-1]
-        coordinate_scale = self._path_model._coefficient_scale
+        q[terminal] = self.waypoints[-1]
+
         if coordinate_scale is not None:
-            # Each derivative buffer is owned by this query. Restore the
-            # physical units only after combining normalized motion terms.
-            velocity = q_s * speed[..., None]
-            if q_s.size == 1:
-                q_ss = (q_ss * speed[..., None]) * speed[..., None] + q_s * accel[
-                    ..., None
-                ]
-            else:
-                q_ss *= speed[..., None]
-                q_ss *= speed[..., None]
-                q_s *= accel[..., None]
-                q_ss += q_s
-            del q_s
             velocity_factor, acceleration_factor = self._sample_unit_factors
             if velocity_factor is None:
-                velocity = _scale_units(
+                velocity[:] = _scale_units(
                     velocity, coordinate_scale, self._speed_scale, 1
                 )
             else:
                 velocity *= velocity_factor
             if acceleration_factor is None:
-                q_ss = _scale_units(q_ss, coordinate_scale, self._speed_scale, 2)
+                acceleration[:] = _scale_units(
+                    acceleration, coordinate_scale, self._speed_scale, 2
+                )
             else:
-                q_ss *= acceleration_factor
-            return q, velocity, q_ss
-        if self._normalized_acceleration_constraints:
-            # Restore speed units first when large physical derivatives
-            # cannot be multiplied by the normalized speeds safely.
-            speed = speed * self._speed_scale
-            accel = (accel * self._speed_scale) * self._speed_scale
-        velocity = q_s * speed[..., None]
-        if q_s.size == 1:
-            q_ss = q_ss * speed[..., None] ** 2 + q_s * accel[..., None]
-        else:
-            q_ss *= speed[..., None] ** 2
-            q_s *= accel[..., None]
-            q_ss += q_s
-        del q_s
-        if not self._normalized_acceleration_constraints and self._speed_scale != 1.0:
+                acceleration *= acceleration_factor
+        elif not self._normalized_acceleration_constraints and self._speed_scale != 1.0:
             velocity *= self._speed_scale
-            q_ss *= self._speed_scale
-            q_ss *= self._speed_scale
-        return q, velocity, q_ss
+            acceleration *= self._speed_scale
+            acceleration *= self._speed_scale
+        return q, velocity, acceleration
 
     def sample_uniform(
         self, count: int = 200

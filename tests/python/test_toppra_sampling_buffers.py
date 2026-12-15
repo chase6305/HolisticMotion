@@ -66,3 +66,54 @@ def test_sampling_buffers_do_not_alias_model_or_previous_results(
         np.testing.assert_array_equal(value, original)
     for name, original in original_result.items():
         np.testing.assert_array_equal(getattr(trajectory.result, name), original)
+
+
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize(
+    "dof,coordinate,clock", [(1, 1.0, 1.0), (7, 1e200, 1e-80), (4, 1e307, 1e-307)]
+)
+def test_large_queries_match_small_batches_and_bound_spline_scratch(
+    monkeypatch, count, dof, coordinate, clock
+):
+    generator = np.random.default_rng(8452)
+    points = generator.uniform(-0.3, 0.3, (count, dof))
+    velocity = np.full(dof, coordinate * clock)
+    acceleration = 2.0 * velocity * clock
+    if coordinate == 1e307:
+        # A stationary coordinate makes the acceleration unit factor too
+        # small to cache. Exercise exponent restoration into an output slice.
+        points.fill(0.0)
+        points[:, 0] = np.linspace(0.0, 1.0, count)
+        acceleration.fill(1.0)
+    trajectory = ToppraTrajectory(
+        points * coordinate, velocity, acceleration, grid_size=65
+    )
+    reference_times = np.r_[
+        trajectory.result.times,
+        generator.uniform(-0.1, 1.1, 128) * trajectory.duration,
+    ]
+    expected = trajectory.sample(reference_times)
+    # Include repeated, unsorted and out-of-domain times in a read-only view.
+    # For a single joint the last block contains one scalar.
+    indices = generator.integers(reference_times.size, size=65538)
+    indices[1] = len(trajectory.result.times) // 2
+    query = reference_times[indices][::-2]
+    query.setflags(write=False)
+    sizes = []
+    evaluate = trajectory._path_model._evaluate
+
+    def observe(values, **kwargs):
+        sizes.append(values.size * dof)
+        return evaluate(values, **kwargs)
+
+    monkeypatch.setattr(trajectory._path_model, "_evaluate", observe)
+    actual = trajectory.sample(query)
+    if count == 2:
+        assert not sizes
+    else:
+        assert len(sizes) > 1 and max(sizes) <= 1 << 16
+    for value, reference in zip(actual, expected):
+        assert value.flags.writeable
+        assert value.tobytes() == reference[indices[::-2]].tobytes()
+    for index, value in enumerate(actual):
+        assert not any(np.shares_memory(value, other) for other in actual[:index])
