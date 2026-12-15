@@ -117,3 +117,42 @@ def test_large_queries_match_small_batches_and_bound_spline_scratch(
         assert value.tobytes() == reference[indices[::-2]].tobytes()
     for index, value in enumerate(actual):
         assert not any(np.shares_memory(value, other) for other in actual[:index])
+
+
+@pytest.mark.parametrize("count,dof", [(2, 2), (5, 2), (5, 8)])
+@pytest.mark.parametrize("coordinate,clock", [(1.0, 1.0), (1.0, 1e-80), (1e200, 1e-80)])
+def test_single_samples_match_batched_clipping_and_interval_selection(
+    count, dof, coordinate, clock
+):
+    s = np.linspace(0.0, 1.0, count)
+    points = np.full((count, dof), -0.0)
+    points[:, 0], points[:, -1] = s, 0.15 * np.sin(4.0 * s)
+    trajectory = ToppraTrajectory(
+        points * coordinate,
+        np.full(dof, coordinate * clock),
+        np.full(dof, (2.0 * coordinate * clock) * clock),
+        grid_size=65,
+        start_path_velocity=-0.0,
+        end_path_velocity=1e-18 * clock,
+    )
+    # Include both sides of a timing node and the exact final waypoint.
+    node, end = trajectory.result.times[[21, -1]]
+    times = np.array(
+        [
+            -end,
+            -0.0,
+            0.0,
+            np.nextafter(node, 0.0),
+            node,
+            np.nextafter(node, end),
+            0.53 * end,
+            np.nextafter(end, 0.0),
+            end,
+            2.0 * end,
+        ]
+    )
+    expected = trajectory.sample(times)
+    for i, time in enumerate(times):
+        for single, batch in zip(trajectory.sample([time]), expected):
+            assert single.shape == (1, dof)
+            assert single.tobytes() == batch[i].tobytes()

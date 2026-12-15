@@ -224,30 +224,36 @@ class _NaturalCubicPath:
         return position, first, second
 
     def _evaluate(
-        self, value: np.ndarray, *, position=None, second=None
+        self, value: float | np.ndarray, *, position=None, second=None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Keep large-coordinate derivatives normalized until needed."""
 
-        index, delta = self._segments(value)
         coefficients = self._normalized_coefficients
         if coefficients is None:
             coefficients = (self.b, self.c, self.d)
+        if np.isscalar(value) and position is None and second is None:
+            # One time sample needs only row views. Evaluate with fresh
+            # arithmetic results so no output can mutate the spline.
+            value = float(value)
+            i = self.grid[1:-1].searchsorted(value, side="right")
+            delta = value - self.grid[i]
+            row = slice(i, i + 1)
+            a = self.a[row]
+            b, c, d = coefficients[0][row], coefficients[1][row], coefficients[2][row]
+            correction = delta * (b + delta * (c + delta * d))
+            if self._coefficient_scale is not None:
+                correction *= self._coefficient_scale
+            position = a + correction
+            twice_c = 2.0 * c
+            first = b + delta * (twice_c + (3.0 * delta) * d)
+            second = twice_c + (6.0 * delta) * d
+            return position, first, second
+        index, delta = self._segments(value)
         # Segment indices are already in range. Non-raising take can fill
         # an output slice directly without buffering a second copy.
         a = self.a.take(index, axis=0, mode="clip", out=position)
         b, c = (block.take(index, axis=0, mode="clip") for block in coefficients[:2])
         d = coefficients[2].take(index, axis=0, mode="clip", out=second)
-        if a.size == 1 and position is None and second is None:
-            # Keep the short expression path for a single scalar sample.
-            correction = delta * (b + delta * (c + delta * d))
-            if self._coefficient_scale is not None:
-                correction = correction * self._coefficient_scale
-            position = a + correction
-            del a, correction
-            first = b + delta * (2.0 * c + 3.0 * delta * d)
-            del b
-            second = 2.0 * c + 6.0 * delta * d
-            return position, first, second
         # Horner steps retain their grouping while reusing the gathered
         # coefficients. None of these buffers aliases the spline.
         correction = delta * d
@@ -2108,7 +2114,8 @@ class ToppraTrajectory:
         self, times: Sequence[float]
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         query = real_array(times, name="sample times").reshape(-1)
-        if not np.isfinite(query).all():
+        finite = isfinite(query[0]) if query.size == 1 else np.isfinite(query).all()
+        if not finite:
             raise ValueError("sample times must be finite")
         # Budget one row of joint data plus position, speed and acceleration
         # along the path. Write large batches directly into the final arrays.
@@ -2124,32 +2131,55 @@ class ToppraTrajectory:
             )
         return q, velocity, acceleration
 
-    def _sample_block(
-        self, query: np.ndarray, out=(None, None, None)
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        q, velocity, acceleration = (None, None, None) if self._sparse_spline else out
-        elapsed = np.clip(query, 0.0, self.duration)
+    def _sample_path(self, query: np.ndarray, *, single: bool):
+        """Evaluate the time law at one instant or a column of instants."""
+        result = self.result
+        if single:
+            # NumPy's clipping of negative zero depends on the version.
+            # Match the batch operation at the lower endpoint.
+            elapsed = min(query[0], result.duration)
+            if elapsed <= 0.0:
+                elapsed = query.clip(0.0, result.duration)[0]
+        else:
+            elapsed = query.clip(0.0, result.duration)
         # Use the prescribed speed at the terminal node. Reintegrating the
         # last interval can lose a small end speed to cancellation. Only
         # acceleration needs to fall back to the preceding interval.
-        node = self.result.times[1:].searchsorted(elapsed, side="right")
-        elapsed -= self.result.times[node]
+        node = result.times[1:].searchsorted(elapsed, side="right")
+        elapsed -= result.times[node]
         start = self._grid[node]
         if self._speed_scale != 1.0:
             elapsed *= self._speed_scale
             speed = self._normalized_speeds[node]
             accelerations = self._normalized_u
         else:
-            speed = self.result.path_speeds[node]
-            accelerations = self.result.path_accelerations
+            speed = result.path_speeds[node]
+            accelerations = result.path_accelerations
         terminal = node == self._grid.size - 1
-        np.minimum(node, len(accelerations) - 1, out=node)
+        if single:
+            node = min(node, len(accelerations) - 1)
+        else:
+            np.minimum(node, len(accelerations) - 1, out=node)
         accel = accelerations[node]
-        s = start + speed * elapsed + 0.5 * accel * elapsed**2
-        np.clip(s, start, self._grid[node + 1], out=s)
+        s = start + speed * elapsed + 0.5 * accel * np.square(elapsed)
         speed += accel * elapsed
-        np.maximum(0.0, speed, out=speed)
-        del start, elapsed, node
+        if single:
+            s = min(max(s, start), self._grid[node + 1])
+            speed = max(speed, 0.0)
+        else:
+            s.clip(start, self._grid[node + 1], out=s)
+            np.maximum(0.0, speed, out=speed)
+            s, speed, accel = s[:, None], speed[:, None], accel[:, None]
+        return s, speed, accel, terminal
+
+    def _sample_block(
+        self, query: np.ndarray, out=(None, None, None)
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        q, velocity, acceleration = (None, None, None) if self._sparse_spline else out
+        # Keep array operations when writing into the last row of an
+        # output buffer or preserving NumPy underflow diagnostics.
+        single = query.size == 1 and q is None and np.geterr()["under"] == "ignore"
+        s, speed, accel, terminal = self._sample_path(query, single=single)
 
         coordinate_scale = self._path_model._coefficient_scale
         if coordinate_scale is None and self._normalized_acceleration_constraints:
@@ -2167,12 +2197,12 @@ class ToppraTrajectory:
             # Preserve the signed zeros from adding the zero curvature
             # terms of the general spline.
             slope = slope + 0.0
-            q = np.multiply(s[:, None], slope, out=q)
+            q = np.multiply(s, slope, out=q)
             if coordinate_scale is not None:
                 q *= coordinate_scale
             q += self.waypoints[0]
-            velocity = np.multiply(slope, speed[:, None], out=velocity)
-            acceleration = np.multiply(slope, accel[:, None], out=acceleration)
+            velocity = np.multiply(slope, speed, out=velocity)
+            acceleration = np.multiply(slope, accel, out=acceleration)
             acceleration += 0.0
         else:
             # Both derivative buffers belong to this query. The first
@@ -2180,13 +2210,13 @@ class ToppraTrajectory:
             q, first, acceleration = self._path_model._evaluate(
                 s, position=q, second=acceleration
             )
-            velocity = np.multiply(first, speed[:, None], out=velocity)
+            velocity = np.multiply(first, speed, out=velocity)
             if coordinate_scale is None:
-                acceleration *= speed[:, None] ** 2
+                acceleration *= np.square(speed)
             else:
-                acceleration *= speed[:, None]
-                acceleration *= speed[:, None]
-            first *= accel[:, None]
+                acceleration *= speed
+                acceleration *= speed
+            first *= accel
             acceleration += first
             del first
         if coordinate_scale is not None:
@@ -2212,7 +2242,7 @@ class ToppraTrajectory:
             # Preserve the zeros produced by the spline and velocity
             # arithmetic before filling in the moving joints.
             positions[:] = self.waypoints[0] + 0.0
-            velocities[:] = speed[:, None] * 0.0
+            velocities[:] = speed * 0.0
             accelerations.fill(0.0)
             # The output slices contain whole rows. Write each row's
             # moving joints together, avoiding large column strides.
@@ -2223,7 +2253,11 @@ class ToppraTrajectory:
             q, velocity, acceleration = out
         # Adding a rounded spline difference to a large offset can erase
         # the final coordinate even at the exact endpoint.
-        q[terminal] = self.waypoints[-1]
+        if single:
+            if terminal:
+                q[0] = self.waypoints[-1]
+        else:
+            q[terminal] = self.waypoints[-1]
         return q, velocity, acceleration
 
     def sample_uniform(
