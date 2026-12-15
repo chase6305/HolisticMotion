@@ -17,7 +17,6 @@ import platform
 import statistics
 import sys
 import time
-import tracemalloc
 import types
 from functools import partial
 from pathlib import Path
@@ -51,6 +50,11 @@ def load_module(path: Path, name: str):
 
 def _traced_bytes(operation):
     """Measure allocations separately so tracing cannot affect the timer."""
+    try:
+        import tracemalloc
+    except ImportError:
+        raise SystemExit("--memory requires Python with tracemalloc support") from None
+
     measurements = []
     for _ in range(3):
         gc.collect()
