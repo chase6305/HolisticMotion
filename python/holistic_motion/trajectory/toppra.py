@@ -2687,12 +2687,6 @@ class ToppraTrajectory:
         )
         s, speed, accel, terminal, slow, tail = self._sample_path(query, single=single)
         coordinate_scale = self._path_model._coefficient_scale
-        if coordinate_scale is None and self._normalized_acceleration_constraints:
-            # Restore speed units first when large physical derivatives
-            # cannot be multiplied by the normalized speeds safely.
-            speed *= self._speed_scale
-            accel *= self._speed_scale
-            accel *= self._speed_scale
         if self.waypoints.shape[0] == 2:
             # An affine path has a single slope vector and no curvature.
             # Broadcast that vector directly into the three output arrays.
@@ -2733,13 +2727,26 @@ class ToppraTrajectory:
                 )
             if tail is not None:
                 self._shift_from_end(tail, q, first, acceleration)
+            # A short spline interval can overflow the acceleration strips
+            # even with unscaled spline coefficients. In that case q_s * u
+            # can overflow in solver units, while u alone can round to zero
+            # in physical units. Combine the factors of each term by exponent.
+            combine_units = (
+                coordinate_scale is None and self._normalized_acceleration_constraints
+            )
+            if combine_units:
+                speed *= self._speed_scale
             velocity = np.multiply(first, speed, out=velocity)
-            if coordinate_scale is None:
-                acceleration *= np.square(speed)
+            if combine_units:
+                acceleration[:] = _scale_units(acceleration, 1.0, speed, 2)
+                first = _scale_units(first, accel, self._speed_scale, 2)
             else:
-                acceleration *= speed
-                acceleration *= speed
-            first *= accel
+                if coordinate_scale is None:
+                    acceleration *= np.square(speed)
+                else:
+                    acceleration *= speed
+                    acceleration *= speed
+                first *= accel
             acceleration += first
             del first
         if slow is not None:

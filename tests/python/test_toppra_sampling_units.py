@@ -189,6 +189,7 @@ def test_samples_just_before_the_end_keep_the_remaining_motion(
     with np.errstate(all="raise"):
         values = trajectory.sample(np.r_[end, times, 0.0, times[0], 2.0 * end])
     single = trajectory.sample(times[0])
+    pair = trajectory.sample([times[0], end])
     # Cross a sampling block boundary with every query anchored at the
     # endpoint. Repeated terminal rows must still return the exact waypoint.
     indices = np.resize([1, 2, 3, 0], 17001)
@@ -197,6 +198,7 @@ def test_samples_just_before_the_end_keep_the_remaining_motion(
         np.testing.assert_allclose(actual[1:4, -1], target, rtol=2e-14, atol=0.0)
         np.testing.assert_array_equal(actual[:, :-1], 7.0 if order == 0 else 0.0)
         np.testing.assert_array_equal(single[order][0], actual[1])
+        assert pair[order].tobytes() == actual[[1, 0]].tobytes()
         assert packed[order].tobytes() == actual[indices].tobytes()
         np.testing.assert_array_equal(actual[-2], actual[1])
         np.testing.assert_array_equal(actual[-1], actual[0])
@@ -268,6 +270,61 @@ def test_subnormal_squared_speeds_preserve_motion_within_one_interval(unit, star
     np.testing.assert_allclose(dq, speed[:, None] * slope, rtol=2e-15, atol=0.0)
     np.testing.assert_allclose(ddq[:, 1], acceleration, rtol=2e-15, atol=0.0)
     np.testing.assert_array_equal(ddq[:, 0], trajectory.result.path_accelerations[0])
+
+
+@pytest.mark.parametrize("clock", [1.0, 2.0**-600])
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+def test_short_first_chord_keeps_representable_joint_acceleration(clock, sign):
+    # An affine three-waypoint spline. Its first interval is 2**-537
+    # wide, so the unscaled acceleration strip overflows. At the slower
+    # clock the path acceleration rounds to zero while q_s * u is finite.
+    length = 2.0**505
+    first = 2.0**-32
+    velocity = length * clock
+    acceleration = velocity * clock
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            [[0.0], [sign * first], [sign * length]],
+            [velocity],
+            [acceleration],
+            gridpoints=[0.0, 0.5, 1.0],
+        )
+        result = trajectory.result
+        q, dq, ddq = trajectory.sample(result.times)
+    assert trajectory.duration * clock == pytest.approx(2.0, rel=2e-14)
+    np.testing.assert_allclose(
+        q[:, 0] * sign, [0.0, first, length / 2, length], rtol=2e-14, atol=0.0
+    )
+    np.testing.assert_allclose(
+        dq[:, 0] * sign / velocity, [0.0, 2.0**-268, 1.0, 0.0], rtol=2e-14, atol=0.0
+    )
+    np.testing.assert_allclose(
+        ddq[:, 0] * sign / acceleration, [1.0, 1.0, -1.0, -1.0], rtol=2e-14, atol=0.0
+    )
+
+
+def test_short_first_chord_preserves_both_terms_of_curved_acceleration():
+    length = 2.0**499
+    points = [
+        [0.0, 0.0],
+        [2.0**-32, 0.0],
+        [length, 0.0],
+        [2 * length, length * 2.0**-28],
+    ]
+    grid = np.linspace(0.0, 1.0, 9)
+    # The lateral acceleration at the midpoint is due to curvature.
+    # Use equal geometries with two clocks so the spline is unchanged.
+    reference = ToppraTrajectory(points, [length] * 2, [length] * 2, gridpoints=grid)
+    clock = 2.0**-600
+    velocity = length * clock
+    acceleration = velocity * clock
+    slow = ToppraTrajectory(points, [velocity] * 2, [acceleration] * 2, gridpoints=grid)
+    times = reference.result.times[2:]
+    expected = reference.sample(times)[2] / length
+    assert np.max(np.abs(expected[:, 1])) > 1e-9
+    with np.errstate(all="raise"):
+        actual = slow.sample(times / clock)[2] / acceleration
+    np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=1e-23)
 
 
 def test_slow_final_interval_preserves_earlier_samples_on_a_curved_path():
