@@ -225,7 +225,7 @@ def test_acceleration_certificate_accounts_for_stationary_derivative_cancellatio
     "coordinate,clock", [(1.0, 1.0), (1e-6, 1e6), (1e100, 1e-50), (1e200, 1e-80)]
 )
 def test_local_repair_avoids_global_slowdown_near_flat_inflection(
-    amplitude, ratio, coordinate, clock
+    monkeypatch, amplitude, ratio, coordinate, clock
 ):
     points = np.column_stack(
         (amplitude * np.array([-1.0, -ratio, 0.0, ratio, 1.0]), np.arange(5.0) - 2.0)
@@ -238,6 +238,18 @@ def test_local_repair_avoids_global_slowdown_near_flat_inflection(
     reference = ToppraTrajectory(
         points * coordinate, velocity, acceleration, gridpoints=coarse
     )
+    # One full physical certificate per candidate suffices for both the
+    # feasibility decision and the weight adjustment after a rejection.
+    checked = []
+    evaluate = ToppraTrajectory._acceleration_bounds
+
+    def observe(self, profile, intervals, derivatives):
+        if intervals.size == profile.size - 1:
+            assert all(previous is not profile for previous in checked)
+            checked.append(profile)
+        return evaluate(self, profile, intervals, derivatives)
+
+    monkeypatch.setattr(ToppraTrajectory, "_acceleration_bounds", observe)
     trajectory = ToppraTrajectory(
         points * coordinate, velocity, acceleration, gridpoints=fine
     )

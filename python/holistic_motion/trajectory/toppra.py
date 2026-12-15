@@ -1409,10 +1409,11 @@ class ToppraTrajectory:
             return x
         intervals = np.arange(x.size - 1)
 
-        def profile_bounds(trial):
-            return self._acceleration_bounds(trial, intervals, derivatives)
+        def peak_acceleration(trial):
+            values = self._acceleration_bounds(trial, intervals, derivatives)
+            return float(values.max())
 
-        def acceptable(trial):
+        def valid_speeds(trial):
             if (
                 not np.isfinite(trial).all()
                 or np.any(trial < 0.0)
@@ -1421,14 +1422,18 @@ class ToppraTrajectory:
                 return False
             if trial[0] != x[0] or trial[-1] != x[-1]:
                 return False
-            # Acceleration is certified directly below. Its cancellation-
+            # Acceleration is certified in physical units. Its cancellation-
             # sensitive half-plane residual must not reject a physical repair.
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 velocity = np.maximum(a[:, -2] * trial[:-1], b[:, -1] * trial[1:])
-            if not np.isfinite(velocity).all() or np.any(velocity > 1.0 + 1e-10):
-                return False
-            values = profile_bounds(trial)
-            return np.isfinite(values).all() and np.all(values <= 1.0 + tolerance)
+            return np.isfinite(velocity).all() and np.all(velocity <= 1.0 + 1e-10)
+
+        def certify(trial, *, need_peak=True):
+            valid = valid_speeds(trial)
+            if not valid and not need_peak:
+                return False, np.inf
+            peak = peak_acceleration(trial)
+            return valid and isfinite(peak) and peak <= 1.0 + tolerance, peak
 
         def flatten(indices):
             trial = x.copy()
@@ -1453,9 +1458,14 @@ class ToppraTrajectory:
         # the whole path. Additional uncertain intervals can require their
         # own plateau before a small global correction is useful.
         trial = flatten(bad)
-        if acceptable(trial):
+        accepted, trial_peak = certify(trial)
+        if accepted:
             return trial
-        full_bounds = profile_bounds(x)
+        full_bounds = (
+            bounds
+            if conditioned.size == intervals.size
+            else self._acceleration_bounds(x, intervals, derivatives)
+        )
         all_bad = np.flatnonzero(
             ~np.isfinite(full_bounds) | (full_bounds > 1.0 + tolerance)
         )
@@ -1486,7 +1496,7 @@ class ToppraTrajectory:
         # a conservative plateau cannot worsen an existing feasible repair.
         base = x[0] + self._grid * (x[-1] - x[0])
         base[0], base[-1] = x[0], x[-1]
-        base_bound = float(np.max(profile_bounds(base)))
+        base_bound = peak_acceleration(base)
 
         def blend(profile, full_bound):
             if not np.isfinite(base_bound) or base_bound >= 1.0:
@@ -1502,31 +1512,36 @@ class ToppraTrajectory:
             for iteration in range(12):
                 candidate = base + weight * (profile - base)
                 candidate[0], candidate[-1] = x[0], x[-1]
-                if acceptable(candidate):
+                # Only the initial retries use the peak to update the weight.
+                accepted, bound = certify(candidate, need_peak=iteration < 3)
+                if accepted:
                     return candidate
-                if iteration < 3:
-                    bound = float(np.max(profile_bounds(candidate)))
-                    if np.isfinite(bound):
-                        weight *= max(
-                            0.0,
-                            1.0 - 2.0 * max(bound - 1.0, 64.0 * np.finfo(float).eps),
-                        )
-                    else:
-                        weight *= 0.5
+                if iteration < 3 and isfinite(bound):
+                    weight *= max(
+                        0.0,
+                        1.0 - 2.0 * max(bound - 1.0, 64.0 * np.finfo(float).eps),
+                    )
                 else:
                     weight *= 0.5
             return None
 
         best, best_time = None, np.inf
-        proposals = (x, trial, expanded, bridged)
-        for index, profile in enumerate(proposals):
-            if any(np.array_equal(profile, previous) for previous in proposals[:index]):
+        # Reuse the whole-path certificates already computed for x and
+        # the local plateau. Each new proposal needs only one bound.
+        proposals = (
+            (x, float(full_bounds.max())),
+            (trial, trial_peak),
+            (expanded, None),
+            (bridged, None),
+        )
+        for index, (profile, bound) in enumerate(proposals):
+            if any(np.array_equal(profile, prev) for prev, _ in proposals[:index]):
                 continue
-            if acceptable(profile):
-                candidate = profile
-            else:
-                bound = float(np.max(profile_bounds(profile)))
-                candidate = blend(profile, bound)
+            # x and the original plateau have already failed certification.
+            accepted = False
+            if bound is None:
+                accepted, bound = certify(profile)
+            candidate = profile if accepted else blend(profile, bound)
             if candidate is None:
                 continue
             speeds = np.sqrt(candidate)
