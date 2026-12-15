@@ -115,6 +115,63 @@ def test_other_coefficient_dtypes_keep_complete_projection(dtype, scale):
     assert toppra._projection_caps(a, b).tobytes() == _complete_caps(a, b).tobytes()
 
 
+@pytest.mark.parametrize("count", [127, 128, 129, 257, 259])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.longdouble])
+def test_complete_projection_keeps_minima_across_strip_blocks(count, dtype):
+    # A winner within the final block, across two blocks, or contributed
+    # by the velocity cap alone. The last row has no finite bound.
+    aa = np.zeros((4, count), dtype=dtype)
+    bb = np.zeros_like(aa)
+    aa[0, -2:], bb[0, -2:] = [0.5, -0.5], 1.0
+    aa[1, [0, -1]], bb[1, [0, -1]] = [0.25, -0.25], -1.0
+    aa[2, -1], bb[2, -1] = -2.0, 0.5
+    a, b = _half_planes(aa, bb, np.ones((4, 1), dtype=dtype))
+    expected = _complete_caps(a, b)
+    with np.errstate(all="raise"):
+        actual = toppra._pair_projection_caps(a, b)
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_wide_projection_bounds_complete_pair_storage(monkeypatch):
+    # Outside the screening range every pair must be visited. Guard the
+    # index request before NumPy can allocate a full quadratic table.
+    count = 1536
+    aa = np.zeros((1, count))
+    bb = np.zeros_like(aa)
+    aa[0, [0, -1]], bb[0, [0, -1]] = [1e101, -1e101], 1e101
+    a, b = _half_planes(aa, bb, np.ones((1, 1)))
+    original = np.triu_indices
+
+    def bounded(n, k=0, m=None):
+        assert n * (n if m is None else m) <= 1 << 14
+        return original(n, k=k, m=m)
+
+    monkeypatch.setattr(np, "triu_indices", bounded)
+    with np.errstate(all="raise"):
+        cap = toppra._projection_caps(a, b)
+    assert cap[0] == (2e101 / (2.0 * (1e101 * 1e101)))
+
+
+def test_cross_block_products_keep_the_diagonal_rounding_dtype():
+    # The two products round to the same float32 value. Comparing the pair
+    # across a block boundary must not turn an infinite cap into a finite one.
+    aa = np.zeros((1, 129))
+    bb = np.zeros_like(aa)
+    aa[0, [0, -1]] = 1.0
+    bb[0, [0, -1]] = [1.0, 1.0 + 2.0**-25]
+    a, b = _half_planes(aa, bb, np.zeros((1, 1)))
+    assert np.isinf(toppra._projection_caps(a.astype(np.float32), b)[0])
+
+
+def test_complete_projection_does_not_evaluate_self_pairs():
+    # Squaring the isolated large normal overflows. No distinct pair does.
+    aa = np.ones((1, 259))
+    aa[0, 128] = 1e200
+    a, b = _half_planes(aa, aa.copy(), np.ones((1, 1)))
+    with np.errstate(all="raise"):
+        assert np.isinf(toppra._projection_caps(a, b)[0])
+
+
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
 def test_large_projection_rejects_nonfinite_coefficients(invalid):
     a, b = _half_planes(np.ones((2, 48)), np.ones((2, 48)), np.ones((2, 1)))

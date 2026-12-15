@@ -265,56 +265,96 @@ class _IntervalConstraints:
         return _intersect_bounds(self.b, rhs, lower, upper)
 
 
+def _velocity_projection_caps(aa, bb, velocity):
+    # Only the negative-y side of a strip can pair with the velocity cap
+    # on y, and only a positive coefficient of x constrains its maximum.
+    divisor = np.abs(aa) * velocity
+    valid = (((aa < 0.0) & (bb > 0.0)) | ((aa > 0.0) & (bb < 0.0))) & (divisor > 0.0)
+    bound = np.abs(bb) + velocity
+    np.divide(bound, divisor, out=bound, where=valid)
+    bound[~valid] = np.inf
+    return bound.min(axis=1, initial=np.inf)
+
+
+def _within_block_caps(aa, bb, left, right):
+    # Gather only distinct pairs. Even a discarded self-product can overflow.
+    # All four selections own their buffers, so reuse them for the products,
+    # determinant and bound without changing the arithmetic grouping.
+    ai, aj = np.take(aa, left, axis=1), np.take(aa, right, axis=1)
+    bi, bj = np.take(bb, left, axis=1), np.take(bb, right, axis=1)
+    ai *= bj
+    aj *= bi
+    ai -= aj
+    del aj
+    np.abs(ai, out=ai)
+    valid = (bi != 0.0) & (bj != 0.0) & (ai > 0.0)
+    np.abs(bi, out=bi)
+    np.abs(bj, out=bj)
+    bi += bj
+    del bj
+    np.divide(bi, ai, out=bi, where=valid)
+    bi[~valid] = np.inf
+    return bi.min(axis=1, initial=np.inf)
+
+
+def _cross_block_caps(ai, bi, aj, bj):
+    # Match the two product buffers in the diagonal calculation, including
+    # their rounding when a and b have different dtypes.
+    shape = (ai.shape[0], ai.shape[1], aj.shape[1])
+    determinant = np.empty(shape, dtype=ai.dtype)
+    product = np.empty_like(determinant)
+    np.multiply(ai[:, :, None], bj[:, None, :], out=determinant)
+    np.multiply(bi[:, :, None], aj[:, None, :], out=product)
+    determinant -= product
+    del product
+    np.abs(determinant, out=determinant)
+    valid = (bi[:, :, None] != 0.0) & (bj[:, None, :] != 0.0) & (determinant > 0.0)
+    bound = np.abs(bi[:, :, None]) + np.abs(bj[:, None, :])
+    np.divide(bound, determinant, out=bound, where=valid)
+    bound[~valid] = np.inf
+    return bound.min(axis=(1, 2))
+
+
 def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Eliminate y from symmetric strips, in bounded interval chunks.
+    """Eliminate y from symmetric strips in bounded blocks.
 
     The first K columns and next K columns are opposite half-planes. Each
     distinct pair gives |a_i*b_j - b_i*a_j|*x <= |b_i| + |b_j|. Include the
-    positive-y velocity half-plane separately; zero-b bounds remain in the
-    scalar backward solve. This halves the pair work and batches NumPy calls.
+    positive-y velocity half-plane separately. The scalar backward solve
+    retains zero-b bounds.
     """
     if not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError("path speed constraints must be finite")
     count = (a.shape[1] - 2) // 2
-    left, right = np.triu_indices(count, k=1)
-    # Target 128 KiB per candidate array to keep CPU scratch cache-friendly.
-    chunk = max(1, min(4096, (1 << 14) // (left.size + count)))
-    result = np.empty(a.shape[0])
-    for offset in range(0, a.shape[0], chunk):
-        aa = a[offset : offset + chunk, :count]
-        bb = b[offset : offset + chunk, :count]
-        velocity_cap = b[offset : offset + chunk, -1:]
-        ai, aj = np.take(aa, left, axis=1), np.take(aa, right, axis=1)
-        bi, bj = np.take(bb, left, axis=1), np.take(bb, right, axis=1)
-        # All four selections own their buffers. Reuse them for the products,
-        # determinant and bound without changing the arithmetic grouping.
-        np.multiply(ai, bj, out=ai)
-        np.multiply(bi, aj, out=aj)
-        np.subtract(ai, aj, out=ai)
-        np.abs(ai, out=ai)
-        del aj
-        valid = (bi != 0.0) & (bj != 0.0) & (ai > 0.0)
-        np.abs(bi, out=bi)
-        np.abs(bj, out=bj)
-        np.add(bi, bj, out=bi)
-        del bj
-        np.divide(bi, ai, out=bi, where=valid)
-        bi[~valid] = np.inf
-        pair_cap = np.min(bi, axis=1, initial=np.inf)
-        del ai, bi, valid
+    # At most 128 x 128 pairs per block, even for a single wide interval.
+    width = 128
+    target = width**2
+    result = np.full(a.shape[0], np.inf, dtype=b.dtype)
+    for start in range(0, count - 1, width):
+        stop = min(start + width, count)
+        left, right = np.triu_indices(stop - start, k=1)
+        chunk = max(1, min(4096, target // (left.size + count)))
+        for offset in range(0, a.shape[0], chunk):
+            rows = slice(offset, offset + chunk)
+            aa, bb = a[rows, start:stop], b[rows, start:stop]
+            best = result[rows]
+            np.minimum(best, _within_block_caps(aa, bb, left, right), out=best)
 
-        divisor = np.abs(aa) * velocity_cap
-        valid = (((aa < 0.0) & (bb > 0.0)) | ((aa > 0.0) & (bb < 0.0))) & (
-            divisor > 0.0
+            # All pairs between disjoint blocks are distinct. Broadcast the
+            # two slices directly, without any rectangular index arrays.
+            for other in range(stop, count, width):
+                columns = slice(other, min(other + width, count))
+                cross = _cross_block_caps(aa, bb, a[rows, columns], b[rows, columns])
+                np.minimum(best, cross, out=best)
+
+    chunk = max(1, min(4096, target // count))
+    for offset in range(0, a.shape[0], chunk):
+        rows = slice(offset, offset + chunk)
+        velocity = _velocity_projection_caps(
+            a[rows, :count], b[rows, :count], b[rows, -1:]
         )
-        bound = np.abs(bb) + velocity_cap
-        np.divide(bound, divisor, out=bound, where=valid)
-        bound[~valid] = np.inf
-        result[offset : offset + chunk] = np.minimum(
-            pair_cap, np.min(bound, axis=1, initial=np.inf)
-        )
-        del divisor, valid, bound, pair_cap
-    return result
+        np.minimum(result[rows], velocity, out=result[rows])
+    return result.astype(float, copy=False)
 
 
 def _projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -495,17 +535,9 @@ def _screened_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     if np.any(~eligible):
         result[~eligible] = _pair_projection_caps(a[~eligible], b[~eligible])
     if np.any(eligible):
-        av, bv = aa[eligible], bb[eligible]
-        velocity_cap = b[eligible, -1:]
-        divisor = np.abs(av) * velocity_cap
-        valid = (((av < 0.0) & (bv > 0.0)) | ((av > 0.0) & (bv < 0.0))) & (
-            divisor > 0.0
-        )
-        bound = np.abs(bv) + velocity_cap
-        np.divide(bound, divisor, out=bound, where=valid)
-        bound[~valid] = np.inf
         result[eligible] = np.minimum(
-            result[eligible], np.min(bound, axis=1, initial=np.inf)
+            result[eligible],
+            _velocity_projection_caps(aa[eligible], bb[eligible], b[eligible, -1:]),
         )
     return result
 
