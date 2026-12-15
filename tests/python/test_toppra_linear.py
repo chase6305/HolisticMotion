@@ -5,6 +5,35 @@ import pytest
 from holistic_motion.trajectory import ToppraTrajectory
 
 
+@pytest.mark.parametrize("coordinate,limit", [(1.0, 1.0), (1e307, 1e307), (1e307, 1.0)])
+def test_straight_path_uses_one_acceleration_strip_per_moving_joint(
+    monkeypatch, coordinate, limit
+):
+    # Cover ordinary, acceleration-normalized and exponent-scaled controls.
+    # Each linear derivative is constant, including on nonuniform grids.
+    matrices = []
+    validate = ToppraTrajectory._validate_speed_profile
+
+    def check_strips(a, b, x):
+        matrices.append((a.shape, b.shape))
+        np.testing.assert_array_equal(a[:, :-2], -b[:, :-2])
+        return validate(a, b, x)
+
+    monkeypatch.setattr(
+        ToppraTrajectory, "_validate_speed_profile", staticmethod(check_strips)
+    )
+    grid = np.array([0.0, 1e-4, 0.12, 0.5, 0.93, 1.0])
+    trajectory = ToppraTrajectory(
+        np.array([[0.0, 0.1, 0.25], [1.0, 0.1, -0.25]]) * coordinate,
+        np.full(3, limit),
+        np.full(3, limit),
+        gridpoints=grid,
+    )
+    shape = (len(grid) - 1, 2 * 2 + 2)
+    assert matrices == [(shape, shape)]
+    np.testing.assert_array_equal(trajectory.result.gridpoints, grid)
+
+
 @pytest.mark.parametrize("dof", [1, 7, 32])
 @pytest.mark.parametrize("grid_kind", ["uniform", "nonuniform", "endpoint_clustered"])
 @pytest.mark.parametrize(

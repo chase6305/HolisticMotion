@@ -730,13 +730,22 @@ class ToppraTrajectory:
                 np.concatenate((grid[distance > 8.0 * np.finfo(float).eps], waypoint_s))
             )
         self._grid = grid
+        # A two-waypoint spline is affine in each coordinate. Its extrema
+        # occur at the endpoints and both derivatives are constant.
+        linear = points.shape[0] == 2
         with np.errstate(over="ignore", invalid="ignore"):
-            path, q_s, q_ss = self._path_model.evaluate_all(grid)
+            path, q_s, q_ss = self._path_model.evaluate_all(
+                grid[[0, -1]] if linear else grid
+            )
         if not all(np.isfinite(value).all() for value in (path, q_s, q_ss)):
             raise ValueError("physical spline positions and derivatives must be finite")
         # Sampling evaluates the spline directly. Release these grid positions
         # before allocating the timing constraints, retaining only derivatives.
         del path
+        if linear:
+            shape = (grid.size, self.dof)
+            q_s = np.broadcast_to(q_s[0], shape)
+            q_ss = np.broadcast_to(q_ss[0], shape)
         self._speed_scale = 1.0
         self._result = self._compute(
             start_path_velocity, end_path_velocity, (q_s, q_ss)
@@ -792,56 +801,51 @@ class ToppraTrajectory:
         with np.errstate(over="ignore"):
             return np.min(ratios, axis=1) ** 2
 
+    def _bernstein_controls(self, q_s, q_ss, ds):
+        # All spline knots are in the grid. On each interval q_s is quadratic
+        # and q_ss is linear. A straight path has one constant derivative and
+        # zero curvature, so all three acceleration strips coincide.
+        if self.waypoints.shape[0] == 2:
+            derivative = q_s[:1, None, :]
+            zero = np.zeros_like(derivative)
+            return derivative, zero, zero
+        first, last = q_s[:-1], q_s[1:]
+        second_first, second_last = q_ss[:-1], q_ss[1:]
+        zero = np.zeros_like(first)
+        derivative = np.stack((first, first + 0.5 * ds * second_first, last), axis=1)
+        second_x = np.stack((second_first, 0.5 * second_last, zero), axis=1)
+        second_y = np.stack((zero, 0.5 * second_first, second_last), axis=1)
+        return derivative, second_x, second_y
+
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         ds = np.diff(self._grid)[:, None]
-        first, last = q_s[:-1], q_s[1:]
-        second_first, second_last = q_ss[:-1], q_ss[1:]
-        # All spline knots are in the grid. On each interval q_s is quadratic
-        # with these Bernstein coefficients, and q_ss is linear.
-        zero = np.zeros_like(first)
         with np.errstate(over="ignore", invalid="ignore"):
-            # A conservative Bernstein control value may overflow even when
-            # the actual geometric derivative stays finite. The range-safe
-            # fallback below constructs it in normalized coordinate units.
-            derivative = np.stack(
-                (first, first + 0.5 * ds * second_first, last), axis=1
-            )
-            acceleration_x = np.stack(
-                (second_first, 0.5 * second_last, zero), axis=1
-            ) - derivative / (2.0 * ds[:, None, :])
-            acceleration_y = np.stack(
-                (zero, 0.5 * second_first, second_last), axis=1
-            ) + derivative / (2.0 * ds[:, None, :])
+            # A conservative control value can overflow even when the
+            # physical derivative stays finite. Keep the range-safe fallback.
+            derivative, second_x, second_y = self._bernstein_controls(q_s, q_ss, ds)
+            common = derivative / (2.0 * ds[:, None])
+            acceleration_x = second_x - common
+            acceleration_y = second_y + common
         self._normalized_acceleration_constraints = not (
             np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
         )
         if self._normalized_acceleration_constraints:
             # Dividing by a short interval can overflow before a large joint
             # acceleration limit restores range. Form those ratios first.
+            del acceleration_x, acceleration_y, common
             with np.errstate(over="ignore", invalid="ignore"):
-                normalized_derivative = derivative / self.max_acceleration
-                acceleration_x = np.stack(
-                    (
-                        second_first / self.max_acceleration,
-                        0.5 * second_last / self.max_acceleration,
-                        zero,
-                    ),
-                    axis=1,
-                ) - normalized_derivative / (2.0 * ds[:, None, :])
-                acceleration_y = np.stack(
-                    (
-                        zero,
-                        0.5 * second_first / self.max_acceleration,
-                        second_last / self.max_acceleration,
-                    ),
-                    axis=1,
-                ) + normalized_derivative / (2.0 * ds[:, None, :])
+                common = (derivative / self.max_acceleration) / (2.0 * ds[:, None])
+                acceleration_x = second_x / self.max_acceleration - common
+                acceleration_y = second_y / self.max_acceleration + common
             if not (
                 np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
             ):
-                return self._range_safe_interval_coefficients()
+                del derivative, second_x, second_y
+                del common, acceleration_x, acceleration_y
+                return self._range_safe_interval_coefficients(ds)
+        del second_x, second_y, common
         unit_scale = max(
             float(np.max(self.max_velocity)),
             float(np.sqrt(np.max(self.max_acceleration))),
@@ -882,13 +886,14 @@ class ToppraTrajectory:
                 solver_acceleration > 0.0, solver_acceleration, 1.0
             )
         if self._normalized_acceleration_constraints:
-            acceleration_x = (acceleration_x * self._speed_scale) * self._speed_scale
-            acceleration_y = (acceleration_y * self._speed_scale) * self._speed_scale
+            for block in (acceleration_x, acceleration_y):
+                block *= self._speed_scale
+                block *= self._speed_scale
         else:
             overflowed = np.isinf(solver_acceleration)
             denominator = np.where(overflowed, 1.0, solver_acceleration)
-            acceleration_x = acceleration_x / denominator
-            acceleration_y = acceleration_y / denominator
+            acceleration_x /= denominator
+            acceleration_y /= denominator
             if np.any(overflowed):
                 # A large normalized limit is still finite as a ratio to a
                 # large geometric coefficient. Combine their exponents;
@@ -921,28 +926,24 @@ class ToppraTrajectory:
                     1,
                     divisors=(self.max_velocity[overflowed],),
                 )
+        del derivative
         a, b = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
         )
         return a, b, self._boundary_velocity_caps(q_s, solver_velocity)
 
     def _range_safe_interval_coefficients(
-        self,
+        self, ds: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         # Choose a binary speed unit from conservative logarithmic bounds.
         # Form each normalized term with its complete scale/limit/interval
         # ratio, even when the corresponding physical coefficient overflows.
-        ds = np.diff(self._grid)[:, None]
-        _, first, second = self._path_model._evaluate(self._grid)
+        grid = self._waypoint_s if self.waypoints.shape[0] == 2 else self._grid
+        _, first, second = self._path_model._evaluate(grid)
         coordinate = self._path_model._coefficient_scale
         if coordinate is None:
             coordinate = np.ones(self.dof)
-        zero = np.zeros_like(first[:-1])
-        derivative = np.stack(
-            (first[:-1], first[:-1] + 0.5 * ds * second[:-1], first[1:]), axis=1
-        )
-        second_x = np.stack((second[:-1], 0.5 * second[1:], zero), axis=1)
-        second_y = np.stack((zero, 0.5 * second[:-1], second[1:]), axis=1)
+        derivative, second_x, second_y = self._bernstein_controls(first, second, ds)
         with np.errstate(divide="ignore"):
             coordinate_log = np.log2(coordinate)
             derivative_log = np.log2(np.abs(derivative))
@@ -991,7 +992,7 @@ class ToppraTrajectory:
         normalized_velocity = _scale_units(
             derivative, coordinate, self._speed_scale, 1, divisors=(self.max_velocity,)
         )
-        endpoints = normalized_velocity[[0, -1], [0, 2]]
+        endpoints = normalized_velocity[[0, -1], [0, -1]]
         inverse = np.max(endpoints**2, axis=1)
         caps = np.divide(
             1.0, inverse, out=np.full_like(inverse, np.inf), where=inverse > 0.0
@@ -1001,12 +1002,10 @@ class ToppraTrajectory:
         )
         return a, b, caps
 
-    def _assemble_constraints(
-        self,
-        acceleration_x: np.ndarray,
-        acceleration_y: np.ndarray,
-        normalized_velocity: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    @staticmethod
+    def _inverse_velocity_caps(normalized_velocity: np.ndarray) -> np.ndarray:
+        if normalized_velocity.shape[1] == 1:
+            return np.max(normalized_velocity[:, 0] ** 2, axis=1)
         p0, p1, p2 = np.moveaxis(normalized_velocity, 1, 0)
         quadratic = p0 - 2.0 * p1 + p2
         ratio = np.clip(
@@ -1020,34 +1019,34 @@ class ToppraTrajectory:
             (1.0 - ratio) ** 2 * p0 + 2.0 * ratio * (1.0 - ratio) * p1 + ratio**2 * p2
         )
         maximum = np.maximum(np.maximum(np.abs(p0), np.abs(p2)), np.abs(extremum))
-        inverse_cap = np.max(maximum**2, axis=1)[:, None]
+        return np.max(maximum**2, axis=1)
+
+    def _assemble_constraints(
+        self,
+        acceleration_x: np.ndarray,
+        acceleration_y: np.ndarray,
+        normalized_velocity: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        inverse_cap = self._inverse_velocity_caps(normalized_velocity)
         # Such a bound cannot restrict any finite squared speed. Dropping it
         # also avoids overflowing redundant projection and reciprocal caps.
         inverse_cap[inverse_cap < _MIN_INVERSE_CAP] = 0.0
-        count = normalized_velocity.shape[0]
+        count = acceleration_x.shape[0]
         # A joint whose waypoints are all identical contributes only 0 <= 1.
         # Keep its samples and limits, but omit its redundant symmetric strips.
         if not self._moving_axes.all():
             acceleration_x = acceleration_x[..., self._moving_axes]
             acceleration_y = acceleration_y[..., self._moving_axes]
-        a = np.concatenate(
-            (
-                acceleration_x.reshape(count, -1),
-                -acceleration_x.reshape(count, -1),
-                inverse_cap,
-                np.zeros_like(inverse_cap),
-            ),
-            axis=1,
-        )
-        b = np.concatenate(
-            (
-                acceleration_y.reshape(count, -1),
-                -acceleration_y.reshape(count, -1),
-                np.zeros_like(inverse_cap),
-                inverse_cap,
-            ),
-            axis=1,
-        )
+        # Fill the negative half directly in its final storage. A straight
+        # path broadcasts one velocity cap across all interval lengths.
+        width = acceleration_x.shape[1] * acceleration_x.shape[2]
+        a = np.empty((count, 2 * width + 2))
+        b = np.empty_like(a)
+        for matrix, controls in ((a, acceleration_x), (b, acceleration_y)):
+            matrix[:, :width] = controls.reshape(count, width)
+            np.negative(matrix[:, :width], out=matrix[:, width:-2])
+        a[:, -2], a[:, -1] = inverse_cap, 0.0
+        b[:, -2], b[:, -1] = 0.0, inverse_cap
         return a, b
 
     def _compute(

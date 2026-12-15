@@ -63,8 +63,9 @@ def test_numpy_result_duration_is_an_owned_scalar():
 
 
 @pytest.mark.parametrize("grid_size", [64, 2048])
+@pytest.mark.parametrize("linear", [False, True])
 def test_numpy_grid_positions_are_released_before_constraint_construction(
-    monkeypatch, grid_size
+    monkeypatch, grid_size, linear
 ):
     positions = []
     evaluate = _NaturalCubicPath.evaluate_all
@@ -85,15 +86,19 @@ def test_numpy_grid_positions_are_released_before_constraint_construction(
 
     monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_positions)
     monkeypatch.setattr(ToppraTrajectory, "_compute", compute_after_release)
+    points = [[0.0, 0.0, 0.0], [1.0, 0.5, -0.25]]
+    if not linear:
+        points.insert(1, [0.5, 0.2, -0.25])
     trajectory = ToppraTrajectory(
-        [[0.0, 0.0, 0.0], [1.0, 0.5, -0.25]],
+        points,
         [1.0, 1.0, 1.0],
         [2.0, 2.0, 2.0],
         grid_size=grid_size,
     )
-    assert sum(size for _, size in positions) == grid_size * 3 * 8
+    evaluations = 2 if linear else trajectory.result.gridpoints.size
+    assert sum(size for _, size in positions) == evaluations * 3 * 8
     sampled, *_ = trajectory.sample([0.0, trajectory.duration])
-    np.testing.assert_allclose(sampled, trajectory.waypoints, atol=1e-15)
+    np.testing.assert_allclose(sampled, trajectory.waypoints[[0, -1]], atol=1e-15)
 
 
 @pytest.mark.parametrize("count", [2, 7])
