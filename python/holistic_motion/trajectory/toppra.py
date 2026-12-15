@@ -815,7 +815,12 @@ class ToppraTrajectory:
         if not np.isfinite(delta).all():
             raise ValueError("waypoint differences must be finite")
         moving = np.any(delta != 0.0, axis=0)
-        self._moving_axes = slice(None) if moving.all() else moving
+        self._moving_axes = slice(None) if moving.all() else np.flatnonzero(moving)
+        # Scattering samples back to their original columns pays off when
+        # most joints are fixed. An affine spline already broadcasts one row.
+        self._sparse_spline = (
+            points.shape[0] > 2 and 4 * np.count_nonzero(moving) <= self.dof
+        )
         if not np.isfinite(lengths).all():
             # Squaring large coordinates can overflow a representable norm.
             # Preserve the ordinary path and use scaled norms only when needed.
@@ -828,6 +833,8 @@ class ToppraTrajectory:
             )
             with np.errstate(over="ignore"):
                 lengths = np.linalg.norm(normalized, axis=1) * scale
+            del normalized, scale
+        del delta
         if not np.isfinite(lengths).all() or np.any(lengths <= 1e-12):
             raise ValueError(
                 "consecutive waypoints must be distinct with finite chord lengths"
@@ -839,7 +846,9 @@ class ToppraTrajectory:
             waypoint_s = np.concatenate(([0.0], np.cumsum(lengths / np.max(lengths))))
         waypoint_s /= waypoint_s[-1]
         self._waypoint_s = waypoint_s
-        self._path_model = _NaturalCubicPath(waypoint_s, points)
+        self._path_model = _NaturalCubicPath(
+            waypoint_s, points[:, self._moving_axes] if self._sparse_spline else points
+        )
 
         if gridpoints is None:
             grid = _default_grid(waypoint_s, grid_size)
@@ -894,12 +903,16 @@ class ToppraTrajectory:
         coordinate_scale = self._path_model._coefficient_scale
         if coordinate_scale is not None:
             factors = []
-            factor = coordinate_scale
+            # Stationary columns have a unit coordinate scale. Include them
+            # when choosing between direct and exponent-safe multiplication.
+            factor = np.ones(self.dof)
+            axes = self._moving_axes if self._sparse_spline else slice(None)
+            factor[axes] = coordinate_scale
             for _ in range(2):
                 with np.errstate(over="ignore", under="ignore"):
                     factor = factor * self._speed_scale
                 safe = (np.isfinite(factor) & (factor >= np.finfo(float).tiny)).all()
-                factors.append(factor if safe else None)
+                factors.append(factor[axes] if safe else None)
             self._sample_unit_factors = tuple(factors)
 
     @property
@@ -1024,13 +1037,13 @@ class ToppraTrajectory:
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        # A stationary axis contributes only 0 <= 1. Omit it before forming
-        # the interval arrays, keeping the full geometry for sampling and
-        # physical verification. Slice a constant derivative before gathering.
+        # Compact splines already contain only moving axes. On full
+        # splines, gather those columns before forming interval controls.
         axes = self._moving_axes
         linear = self.waypoints.shape[0] == 2
         rows = slice(1) if linear else slice(None)
-        q_s, q_ss = q_s[rows, axes], q_ss[rows, axes]
+        columns = slice(None) if self._sparse_spline else axes
+        q_s, q_ss = q_s[rows, columns], q_ss[rows, columns]
         max_velocity = self.max_velocity[axes]
         max_acceleration = self.max_acceleration[axes]
         ds = np.diff(self._grid)[:, None]
@@ -1185,9 +1198,10 @@ class ToppraTrajectory:
         max_velocity = self.max_velocity[axes]
         max_acceleration = self.max_acceleration[axes]
         coordinate = self._path_model._coefficient_scale
-        coordinate = 1.0 if coordinate is None else coordinate[axes]
+        columns = slice(None) if self._sparse_spline else axes
+        coordinate = 1.0 if coordinate is None else coordinate[columns]
         derivative, second_x, second_y = self._bernstein_controls(
-            first[:, axes], second[:, axes], ds
+            first[:, columns], second[:, columns], ds
         )
         twice_ds = 2.0 * ds[:, None]
         with np.errstate(divide="ignore"):
@@ -1458,19 +1472,22 @@ class ToppraTrajectory:
     ) -> np.ndarray:
         """Bound physical acceleration without subtracting large LP products."""
         q_s, q_ss = derivatives
+        limits = self.max_acceleration
+        if self._sparse_spline:
+            limits = limits[self._moving_axes]
         widths = np.diff(self._grid)
         if self.waypoints.shape[0] == 2:
             # All three acceleration controls are q_s * u. The spline
             # magnitude used in the rounding allowance is |q_s * u| too.
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 slope = _scale_units(
-                    q_s[0], 1.0, self._speed_scale, 2, divisors=(self.max_acceleration,)
+                    q_s[0], 1.0, self._speed_scale, 2, divisors=(limits,)
                 )
                 u = (x[intervals + 1] - x[intervals]) / (2.0 * widths[intervals])
                 bound = np.max(np.abs(slope)) * np.abs(u)
                 return bound + (64.0 * np.finfo(float).eps) * (bound + bound)
         result = np.empty(intervals.size)
-        chunk = max(1, (1 << 13) // self.dof)
+        chunk = max(1, (1 << 13) // q_s.shape[1])
         for begin in range(0, intervals.size, chunk):
             index = intervals[begin : begin + chunk]
             ds = widths[index, None]
@@ -1481,7 +1498,7 @@ class ToppraTrajectory:
                         1.0,
                         self._speed_scale,
                         2,
-                        divisors=(self.max_acceleration,),
+                        divisors=(limits,),
                     )
                     for block in (
                         q_s[index],
@@ -1533,7 +1550,7 @@ class ToppraTrajectory:
                             coordinate_scale,
                             self._speed_scale,
                             2,
-                            divisors=(self.max_acceleration,),
+                            divisors=(limits,),
                         )
                     )
                     for block in coefficients
@@ -1802,7 +1819,7 @@ class ToppraTrajectory:
         # Budget one row of joint data plus position, speed and acceleration
         # along the path. Write large batches directly into the final arrays.
         chunk = max(1, (1 << 16) // (self.dof + 3))
-        if query.size <= chunk:
+        if not self._sparse_spline and query.size <= chunk:
             return self._sample_block(query)
         shape = (query.size, self.dof)
         q, velocity, acceleration = np.empty(shape), np.empty(shape), np.empty(shape)
@@ -1816,7 +1833,7 @@ class ToppraTrajectory:
     def _sample_block(
         self, query: np.ndarray, out=(None, None, None)
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        q, velocity, acceleration = out
+        q, velocity, acceleration = (None, None, None) if self._sparse_spline else out
         elapsed = np.clip(query, 0.0, self.duration)
         # Use the prescribed speed at the terminal node. Reintegrating the
         # last interval can lose a small end speed to cancellation. Only
@@ -1878,10 +1895,6 @@ class ToppraTrajectory:
             first *= accel[:, None]
             acceleration += first
             del first
-        # Adding a rounded spline difference to a large offset can erase
-        # the final coordinate even at the exact endpoint.
-        q[terminal] = self.waypoints[-1]
-
         if coordinate_scale is not None:
             velocity_factor, acceleration_factor = self._sample_unit_factors
             if velocity_factor is None:
@@ -1900,6 +1913,23 @@ class ToppraTrajectory:
             velocity *= self._speed_scale
             acceleration *= self._speed_scale
             acceleration *= self._speed_scale
+        if self._sparse_spline:
+            positions, velocities, accelerations = out
+            # Preserve the zeros produced by the spline and velocity
+            # arithmetic before filling in the moving joints.
+            positions[:] = self.waypoints[0] + 0.0
+            velocities[:] = speed[:, None] * 0.0
+            accelerations.fill(0.0)
+            # The output slices contain whole rows. Write each row's
+            # moving joints together, avoiding large column strides.
+            cells = np.arange(0, positions.size, self.dof)[:, None] + self._moving_axes
+            positions.reshape(-1)[cells] = q
+            velocities.reshape(-1)[cells] = velocity
+            accelerations.reshape(-1)[cells] = acceleration
+            q, velocity, acceleration = out
+        # Adding a rounded spline difference to a large offset can erase
+        # the final coordinate even at the exact endpoint.
+        q[terminal] = self.waypoints[-1]
         return q, velocity, acceleration
 
     def sample_uniform(

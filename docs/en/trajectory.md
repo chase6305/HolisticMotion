@@ -339,7 +339,9 @@ actual input equals that cap exactly. Otherwise it recomputes the transition
 at the actual speed. It also checks all interval half-planes after the forward
 pass. Joints with identical coordinates at every waypoint still have their
 limits validated and appear in every sample. They contribute no timing
-constraints.
+constraints. When most joints are stationary, NumPy can fit the spline
+to just the moving joints and restore the original column order at sampling
+time. Chord lengths still use the complete waypoint vectors.
 
 For larger float64 problems, projection uses conservative rounding bounds to
 screen pairs of acceleration constraints. Small problems, uncertain candidates
