@@ -335,6 +335,9 @@ For two adjacent squared path speeds `x` and `y`, NumPy stores each
 acceleration constraint once as `|a*x + b*y| <= 1`. It orients the coefficients
 so `b >= 0` and uses the two sides of the same strip to compute upper and lower
 bounds. The interval velocity limit applies independently to both speeds.
+If all acceleration strips have slack for every pair of speeds allowed by
+the velocity limits, NumPy can intersect adjacent velocity caps directly.
+It still checks the resulting profile on every interval.
 
 For multi-waypoint paths, NumPy evaluates transitions at neighboring speed
 caps in batches. The sequential solver reuses a transition only when the

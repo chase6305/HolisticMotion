@@ -22,6 +22,7 @@ _MAX_PATH_SPEED = np.sqrt(np.finfo(float).max)
 # gives an infinite cap when inverted.
 _MIN_INVERSE_CAP = 1.0 / float(np.finfo(float).max)
 _LARGE_GEOMETRY = np.sqrt(np.finfo(float).max) / 16.0
+_TRANSITION_ROUNDOFF = 8.0 * np.finfo(float).eps
 _PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
 
 
@@ -253,6 +254,35 @@ def _positive_vector(value: Sequence[float], dof: int, name: str) -> np.ndarray:
     return result
 
 
+def _velocity_profile(a, b, inverse_cap, start_x, end_x) -> np.ndarray | None:
+    """Solve independent node caps when every acceleration strip has slack."""
+    # Keep the reciprocal caps, half-caps and products in range.
+    if not (
+        inverse_cap.min() >= 4.0 * np.finfo(float).tiny
+        and inverse_cap.max() <= _MAX_PATH_SPEED
+    ):
+        return None
+    # Each interval bounds x and y by 1/inverse_cap. If |a| and b
+    # are both below inverse_cap/2, then |a*x + b*y| < 1 everywhere
+    # in that box. Leave room for projection and transition rounding.
+    for rows in _interval_blocks(len(a), a.shape[1]):
+        limit = (0.5 - _PROJECTION_ROUNDOFF) * inverse_cap[rows, None]
+        if not ((b[rows] <= limit).all() and (np.abs(a[rows]) <= limit).all()):
+            return None
+    # Leave any boundary tolerance decision to the full interval solve.
+    caps = 1.0 / inverse_cap
+    if start_x > caps[0] or end_x > caps[-1]:
+        return None
+
+    # The outgoing interval supplies the backward cap. Round the incoming
+    # limit exactly as the forward pass does before intersecting the two.
+    x = np.empty(len(a) + 1)
+    x[0], x[-1] = start_x, end_x
+    incoming = (1.0 + _TRANSITION_ROUNDOFF) / inverse_cap[:-1]
+    np.minimum(caps[1:], incoming, out=x[1:-1])
+    return x
+
+
 def _intersect_bounds(a, b, lower, upper, cap):
     """Intersect |a*x + b*y| <= 1 with the controllable y interval."""
 
@@ -281,7 +311,7 @@ def _forward_limits(a, b, x, stop_cap, valid):
     # Apply rounding before division so a tiny coefficient cannot amplify
     # a dimensionless residual at a projected boundary.
     rhs = a * x
-    rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(rhs))
+    rounding = _TRANSITION_ROUNDOFF * np.maximum(1.0, np.abs(rhs))
     np.subtract(1.0, rhs, out=rhs)
     if stop_cap is None:
         rhs += rounding
@@ -382,13 +412,13 @@ def _check_forward_bounds(a, b, inverse_cap, x, lower, reachable):
     # Test the raw maximum before clamping y to the successor floor.
     for rows in _interval_blocks(len(a), a.shape[1]):
         product = a[rows] * x[rows, None]
-        rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(product))
+        rounding = _TRANSITION_ROUNDOFF * np.maximum(1.0, np.abs(product))
         bb = b[rows]
         fixed = bb == 0.0
         failed = (fixed & ((1.0 - product) + rounding < -1e-12)).any(axis=1)
         speed = inverse_cap[rows] * x[rows]
         failed |= (
-            (1.0 - speed) + (8.0 * np.finfo(float).eps) * np.maximum(1.0, speed)
+            (1.0 - speed) + _TRANSITION_ROUNDOFF * np.maximum(1.0, speed)
         ) < -1e-12
         # -a*x - b*y <= 1 gives a lower bound wherever b > 0.
         # Rounding a stop at a zero successor floor cannot raise that floor.
@@ -1351,13 +1381,17 @@ class ToppraTrajectory:
         if self.waypoints.shape[0] == 2:
             x = self._solve_linear(a, b, inverse_cap, start_x, end_x)
         else:
-            projected = _projection_caps(a, b, inverse_cap)
-            # Individual bounds may exceed the finite speed range. The
-            # intersections check feasibility and the actual interval
-            # products are verified separately below.
-            with np.errstate(over="ignore"):
-                x = self._solve_intervals(a, b, inverse_cap, projected, start_x, end_x)
-            del projected
+            x = _velocity_profile(a, b, inverse_cap, start_x, end_x)
+            if x is None:
+                projected = _projection_caps(a, b, inverse_cap)
+                # Individual bounds may exceed the finite speed range. The
+                # intersections check feasibility and the actual interval
+                # products are verified separately below.
+                with np.errstate(over="ignore"):
+                    x = self._solve_intervals(
+                        a, b, inverse_cap, projected, start_x, end_x
+                    )
+                del projected
         ds = np.diff(self._grid)
         conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
         # Only the velocity cap is needed for any physical-unit repair.
@@ -1772,7 +1806,7 @@ class ToppraTrajectory:
         # as to every strip with a zero x coefficient. Keep the unrounded
         # controllable limit for detecting exact stops.
         reachable_caps = np.divide(
-            1.0 + 8.0 * np.finfo(float).eps,
+            1.0 + _TRANSITION_ROUNDOFF,
             inverse_cap,
             out=np.full_like(inverse_cap, np.inf),
             where=inverse_cap > 0.0,
@@ -1789,7 +1823,7 @@ class ToppraTrajectory:
         x = np.empty_like(upper)
         x[0] = start_x
         at_upper = start_x == upper[0]
-        stop_threshold = 1.0 - 8.0 * np.finfo(float).eps
+        stop_threshold = 1.0 - _TRANSITION_ROUNDOFF
         for index in range(len(a)):
             hi = upper[index + 1]
             lo = 0.0 if lower is None else lower[index + 1]

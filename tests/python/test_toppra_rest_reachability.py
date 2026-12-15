@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from holistic_motion.trajectory import ToppraTrajectory
-from holistic_motion.trajectory.toppra import _projection_caps
+from holistic_motion.trajectory.toppra import _projection_caps, _velocity_profile
 from toppra_reference import solve_intervals
 
 
@@ -93,6 +93,34 @@ def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
         options["start_path_velocity"] = 0.0
         with pytest.raises(ValueError, match="start velocity cannot reach"):
             ToppraTrajectory(*args, **options)
+
+
+def test_independent_velocity_caps_round_only_the_incoming_side():
+    eps = np.finfo(float).eps
+    inverse_cap = np.array([1.0, 0.5, 0.5 + eps, 0.5 - eps, 1.0, 2.0])
+    b = np.tile(inverse_cap[:, None], (1, 3)) * 0.25
+    a = b * np.array([-1.0, 0.0, 1.0])
+    expected = solve_intervals(
+        a, b, inverse_cap, _projection_caps(a, b, inverse_cap), 1.0, 0.5
+    )
+    actual = _velocity_profile(a, b, inverse_cap, 1.0, 0.5)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual[1] > 1.0
+    assert actual[2] == 1.0 / inverse_cap[2]
+
+
+def test_velocity_shortcut_checks_all_blocks_and_both_boundaries():
+    a = np.full((129, 129), 0.1)
+    b, inverse_cap = a.copy(), np.ones(len(a))
+    assert _velocity_profile(a, b, inverse_cap, 0.0, 0.25) is not None
+    for start, end in [(1.01, 0.0), (0.0, 1.01)]:
+        assert _velocity_profile(a, b, inverse_cap, start, end) is None
+    for values in (a, b):
+        values[-1, -1] = 2.0
+        assert _velocity_profile(a, b, inverse_cap, 0.0, 0.25) is None
+        values[-1, -1] = 0.1
+    inverse_cap[-1] = 0.0
+    assert _velocity_profile(a, b, inverse_cap, 0.0, 0.25) is None
 
 
 def test_turnaround_uses_one_oriented_strip_per_control_and_moving_joint(monkeypatch):
