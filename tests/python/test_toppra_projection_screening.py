@@ -95,6 +95,17 @@ def test_screening_preserves_every_pair_minimum(count, pattern, strided):
     assert (aa.tobytes(), bb.tobytes(), inverse_cap.tobytes()) == before
 
 
+@pytest.mark.parametrize("count", [6, 9, 15])
+def test_screening_long_narrow_problems_preserves_the_complete_projection(count):
+    generator = np.random.default_rng(3919)
+    aa, bb = generator.normal(size=(2, 1101, count))
+    aa[::2] = -bb[::2]
+    inverse_cap = generator.uniform(0.1, 2.0, len(aa))
+    expected = _complete_caps(aa, bb, inverse_cap)
+    actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual.tobytes() == expected.tobytes()
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.longdouble])
 @pytest.mark.parametrize("scale", [1e-10, 1.0, 1e10])
 def test_other_coefficient_dtypes_keep_complete_projection(dtype, scale):

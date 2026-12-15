@@ -387,6 +387,27 @@ def _positive_vector(value: Sequence[float], dof: int, name: str) -> np.ndarray:
     return result
 
 
+def _limiting_strips(a, b, inverse_cap):
+    """Omit controls with slack even at both squared-speed limits."""
+    # On every row x,y <= 1/inverse_cap. If |a| and b are at most
+    # inverse_cap/4, then |a*x + b*y| <= 1/2. Try the row with the
+    # loosest speed bound first to rule out a reduction cheaply.
+    row = inverse_cap.argmin()
+    limit = 0.25 * float(inverse_cap[row])
+    if limit <= 0.0 or b[row].min() > limit:
+        return None
+    inactive = np.ones(a.shape[1], dtype=bool)
+    with np.errstate(under="ignore"):
+        for rows in _interval_blocks(len(a), a.shape[1]):
+            limits = 0.25 * inverse_cap[rows, None]
+            inactive &= np.all(
+                (np.abs(a[rows]) <= limits) & (b[rows] <= limits), axis=0
+            )
+            if not inactive.any():
+                return None
+    return np.flatnonzero(~inactive)
+
+
 def _velocity_profile(a, b, inverse_cap, start_x, end_x) -> np.ndarray | None:
     """Solve independent node caps when every acceleration strip has slack."""
     # Keep the reciprocal caps, half-caps and products in range.
@@ -785,7 +806,7 @@ def _projection_caps(
     use_screen = (
         a.dtype == np.float64
         and b.dtype == np.float64
-        and count >= 16
+        and count >= 6
         and (count >= 48 or len(a) * pairs > 1 << 14)
     )
     result = np.empty(len(a), dtype=b.dtype)
@@ -1142,47 +1163,30 @@ class ToppraTrajectory:
                 np.concatenate((grid[distance > 8.0 * np.finfo(float).eps], waypoint_s))
             )
         self._grid = grid
-        # A two-waypoint spline is affine in each coordinate. Its extrema
-        # occur at the endpoints and both derivatives are constant.
-        linear = points.shape[0] == 2
-        with np.errstate(over="ignore", invalid="ignore"):
-            path, q_s, q_ss = self._path_model.evaluate_all(
-                grid[[0, -1]] if linear else grid
-            )
-        if not all(np.isfinite(value).all() for value in (path, q_s, q_ss)):
-            raise ValueError("physical spline positions and derivatives must be finite")
-        # Sampling evaluates the spline directly. Release these grid positions
-        # before allocating the timing constraints, retaining only derivatives.
-        del path
-        if linear:
-            shape = (grid.size, self.dof)
-            q_s = np.broadcast_to(q_s[0], shape)
-            q_ss = np.broadcast_to(q_ss[0], shape)
         self._speed_scale = 1.0
-        self._result = self._compute(
-            start_path_velocity, end_path_velocity, (q_s, q_ss)
-        )
+        self._result = self._compute(start_path_velocity, end_path_velocity)
         # Sampling uses the validated grid and evaluates derivatives on demand.
         self._grid = self._result.gridpoints
-        if units is not None:
-            self._path_model._restore_coordinates(units)
-            self.max_velocity, self.max_acceleration = physical_limits
         coordinate_scale = self._path_model._coefficient_scale
         self._boundary_velocity = None
-        if (self._speed_scale != 1.0 or coordinate_scale is not None) and (
-            start_path_velocity or end_path_velocity
-        ):
-            # Avoid a round trip through the solver units when sampling
-            # at either prescribed boundary.
+        scaled = (
+            units is not None
+            or coordinate_scale is not None
+            or self._speed_scale != 1.0
+        )
+        if scaled and (start_path_velocity or end_path_velocity):
+            # Avoid a round trip through solver units. Only these two
+            # velocities need the original boundary derivatives.
+            slope = self._path_model.evaluate(self._grid[[0, -1]], order=1)
             with np.errstate(under="ignore"):
                 rates = self._result.path_speeds[[0, -1], None]
                 if units is None:
-                    self._boundary_velocity = q_s[[0, -1]] * rates
+                    self._boundary_velocity = slope * rates
                 else:
-                    self._boundary_velocity = _scale_units(
-                        q_s[[0, -1]], units, rates, 1
-                    )
+                    self._boundary_velocity = _scale_units(slope, units, rates, 1)
         if units is not None:
+            self._path_model._restore_coordinates(units)
+            self.max_velocity, self.max_acceleration = physical_limits
             self._sample_unit_factors = (None, None)
         elif coordinate_scale is not None:
             factors = []
@@ -1674,12 +1678,28 @@ class ToppraTrajectory:
         np.abs(a, where=b == 0.0, out=a)
         np.abs(b, out=b)
 
-    def _compute(
-        self,
-        start_velocity: float,
-        end_velocity: float,
-        derivatives: tuple[np.ndarray, np.ndarray],
-    ) -> ToppraResult:
+    def _grid_derivatives(self):
+        # A two-waypoint spline is affine in each coordinate. Its extrema
+        # occur at the endpoints and both derivatives are constant.
+        grid = self._grid
+        linear = self.waypoints.shape[0] == 2
+        with np.errstate(over="ignore", invalid="ignore"):
+            path, q_s, q_ss = self._path_model.evaluate_all(
+                grid[[0, -1]] if linear else grid
+            )
+        if not all(np.isfinite(value).all() for value in (path, q_s, q_ss)):
+            raise ValueError("physical spline positions and derivatives must be finite")
+        # Sampling evaluates the spline directly. Release these grid positions
+        # before allocating the timing constraints, retaining only derivatives.
+        del path
+        if linear:
+            shape = (grid.size, self.dof)
+            q_s = np.broadcast_to(q_s[0], shape)
+            q_ss = np.broadcast_to(q_ss[0], shape)
+        return q_s, q_ss
+
+    def _compute(self, start_velocity: float, end_velocity: float) -> ToppraResult:
+        derivatives = self._grid_derivatives()
         # A very loose bound can yield a ratio below the float range.
         # Even the largest finite squared speed cannot make it binding.
         with np.errstate(under="ignore"):
@@ -1706,8 +1726,22 @@ class ToppraTrajectory:
             )
             del a, b
         else:
+            # Narrow intervals always need a physical check. Otherwise
+            # release the derivatives before the projection and evaluate
+            # them again only if the solver detects cancellation.
+            narrow = np.flatnonzero(ds < 1e-7)
+            if not narrow.size:
+                derivatives = None
             x = _velocity_profile(a, b, inverse_cap, start_x, end_x)
             if x is None:
+                keep = _limiting_strips(a, b, inverse_cap)
+                if keep is not None and keep.size:
+                    a = a.take(keep, axis=1)
+                    b = b.take(keep, axis=1)
+                elif keep is not None:
+                    # Retain the velocity bounds for the full feasibility
+                    # check at a prescribed moving boundary.
+                    a = b = np.zeros((len(a), 1))
                 projected = _projection_caps(a, b, inverse_cap)
                 # Individual bounds may exceed the finite speed range, and
                 # a tolerance on a subnormal squared speed can round to zero.
@@ -1724,10 +1758,11 @@ class ToppraTrajectory:
             del a, b
             # A nearby stationary derivative can hide cancellation even when
             # the half-plane products themselves stay small.
-            narrow = np.flatnonzero(ds < 1e-7)
             if narrow.size:
                 conditioned = np.union1d(conditioned, narrow)
             if conditioned.size:
+                if derivatives is None:
+                    derivatives = self._grid_derivatives()
                 x = self._repair_roundoff_profile(
                     inverse_cap, x, conditioned, derivatives
                 )

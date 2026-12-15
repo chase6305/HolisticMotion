@@ -80,19 +80,21 @@ def test_numpy_grid_positions_are_released_before_constraint_construction(
 ):
     positions = []
     evaluate = _NaturalCubicPath.evaluate_all
-    compute = ToppraTrajectory._compute
+    coefficients = ToppraTrajectory._interval_coefficients
 
     def observe_positions(path, grid):
         values = evaluate(path, grid)
         positions.append((weakref.ref(values[0]), values[0].nbytes))
         return values
 
-    def compute_after_release(trajectory, *args):
+    def coefficients_after_release(trajectory, *args):
         _assert_arrays_released([reference for reference, _ in positions])
-        return compute(trajectory, *args)
+        return coefficients(trajectory, *args)
 
     monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_positions)
-    monkeypatch.setattr(ToppraTrajectory, "_compute", compute_after_release)
+    monkeypatch.setattr(
+        ToppraTrajectory, "_interval_coefficients", coefficients_after_release
+    )
     points = [[0.0, 0.0, 0.0], [1.0, 0.5, -0.25]]
     if not linear:
         points.insert(1, [0.5, 0.2, -0.25])
@@ -106,6 +108,38 @@ def test_numpy_grid_positions_are_released_before_constraint_construction(
     assert sum(size for _, size in positions) == evaluations * 3 * 8
     sampled, *_ = trajectory.sample([0.0, trajectory.duration])
     np.testing.assert_allclose(sampled, trajectory.waypoints[[0, -1]], atol=1e-15)
+
+
+@pytest.mark.parametrize("clock", [1.0, 1e-90])
+def test_numpy_regular_grid_releases_derivatives_before_reachability(
+    monkeypatch, clock
+):
+    derivatives = []
+    coefficients = ToppraTrajectory._interval_coefficients
+    solve = ToppraTrajectory._solve_intervals
+
+    def observe(trajectory, first, second):
+        derivatives.extend((weakref.ref(first), weakref.ref(second)))
+        return coefficients(trajectory, first, second)
+
+    def solve_after_release(*args):
+        _assert_arrays_released(derivatives)
+        derivatives.clear()
+        return solve(*args)
+
+    monkeypatch.setattr(ToppraTrajectory, "_interval_coefficients", observe)
+    monkeypatch.setattr(
+        ToppraTrajectory, "_solve_intervals", staticmethod(solve_after_release)
+    )
+    trajectory = ToppraTrajectory(
+        [[0.0, 0.0], [0.3, 0.5], [1.0, 1.0]],
+        np.full(2, clock),
+        np.array([2.0, 1e12]) * clock**2,
+        grid_size=513,
+        end_path_velocity=0.1 * clock,
+    )
+    assert not derivatives
+    assert trajectory.result.path_speeds[-1] == 0.1 * clock
 
 
 @pytest.mark.parametrize("count", [2, 7])

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from holistic_motion.trajectory import ToppraTrajectory
+from holistic_motion.trajectory import ToppraTrajectory, toppra
 from holistic_motion.trajectory.toppra import _projection_caps, _velocity_profile
 from toppra_reference import solve_intervals
 
@@ -121,6 +121,58 @@ def test_velocity_shortcut_checks_all_blocks_and_both_boundaries():
         values[-1, -1] = 0.1
     inverse_cap[-1] = 0.0
     assert _velocity_profile(a, b, inverse_cap, 0.0, 0.25) is None
+
+
+def test_loose_strips_must_have_slack_in_every_interval():
+    inverse_cap = np.ones(129)
+    a = np.full((129, 129), -0.25)
+    b = -a
+    # Only the last block has these restrictions. Include both signs of
+    # a and a separate y bound just outside the screening threshold.
+    above = np.nextafter(0.25, np.inf)
+    a[-1, 1:3] = -above, above
+    b[-1, -1] = above
+    np.testing.assert_array_equal(
+        toppra._limiting_strips(a, b, inverse_cap), [1, 2, 128]
+    )
+    inverse_cap[-1] = 0.0
+    assert toppra._limiting_strips(a, b, inverse_cap) is None
+
+
+@pytest.mark.parametrize("end", [0.0, 0.125, np.nextafter(0.5, 1.0)])
+def test_screened_acceleration_preserves_the_limiting_joint_velocity(monkeypatch, end):
+    # Only the first joint constrains acceleration. The last joint has
+    # a loose acceleration bound but limits the path speed to 0.5.
+    args = (np.outer([0.0, 0.5, 1.0], [1.0, 1.0, 3.0]), [10.0, 10.0, 1.5])
+    options = {"grid_size": 33, "start_path_velocity": 0.25, "end_path_velocity": end}
+    acceleration = [2.0, 1e12, 1e12]
+    with monkeypatch.context() as context:
+        context.setattr(toppra, "_limiting_strips", lambda *args: None)
+        expected = ToppraTrajectory(*args, acceleration, **options)
+    solve = ToppraTrajectory._solve_intervals
+    widths = []
+
+    def observe(a, *args):
+        widths.append(a.shape[1])
+        return solve(a, *args)
+
+    monkeypatch.setattr(ToppraTrajectory, "_solve_intervals", staticmethod(observe))
+    actual = ToppraTrajectory(*args, acceleration, **options)
+    assert widths == [3]
+    assert actual.result.path_speeds[16] == 0.5
+    for name in ("path_speeds", "path_accelerations", "times"):
+        np.testing.assert_array_equal(
+            getattr(actual.result, name), getattr(expected.result, name)
+        )
+
+
+def test_all_loose_strips_retain_the_moving_boundary_feasibility_check():
+    args = ([[0.0], [0.5], [1.0]], [0.5], [1e12])
+    near = np.nextafter(0.5, 1.0)
+    trajectory = ToppraTrajectory(*args, end_path_velocity=near, grid_size=33)
+    assert trajectory.result.path_speeds[-1] == near
+    with pytest.raises(ValueError, match="infeasible near gridpoint"):
+        ToppraTrajectory(*args, end_path_velocity=0.5 + 5e-12, grid_size=33)
 
 
 def test_turnaround_uses_one_oriented_strip_per_control_and_moving_joint(monkeypatch):
