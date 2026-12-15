@@ -594,7 +594,7 @@ def _predict_ramp(a, b, caps, start, *, forward):
                         if forward:
                             rhs += rounding * max(1.0, abs(product))
                         bound = rhs / output_coef
-                        if bound <= 0.0:
+                        if forward and bound <= 0.0:
                             cap = 0.0
                         elif bound < cap:
                             cap = bound
@@ -655,6 +655,87 @@ def _batch_limits(a, b, valid, caps, speeds, *, forward, lower=None):
     return guess, bounds if forward else None
 
 
+def _backward_maxima(a, b, caps, coupled, all_coupled, values):
+    """Propagate upper bounds on x, or on -x, using the negative a coefficients."""
+    if not coupled.any():
+        values[:-1] = caps
+        return
+    if all_coupled.all():
+        coupled = None
+    guess, _ = _batch_limits(a, b, coupled, caps, values, forward=False)
+    # A changed successor affects only its predecessors up to the next
+    # exact match. Skip the runs already checked by the batch.
+    index = len(a)
+    for start in np.flatnonzero(values[1:-1] != guess[1:])[::-1]:
+        if start >= index:
+            continue
+        index = int(start)
+        while index >= 0 and isfinite(values[index + 1]):
+            mask = None if all_coupled[index] else coupled[index]
+            before = _transition_limits(
+                -1.0 - b[index] * values[index + 1], a[index], mask
+            )
+            values[index] = min(caps[index], before)
+            if values[index] == guess[index]:
+                break
+            index -= 1
+
+
+def _moving_bounds(a, b, inverse_cap, caps, coupled, all_coupled, lower, upper) -> int:
+    """Solve a suffix with a moving endpoint and return the unsolved prefix length."""
+    count = len(a)
+    minimum_steps = 48
+    if count < minimum_steps or not (a.dtype == b.dtype == caps.dtype == np.float64):
+        return count
+    # With a close to -b, squared speed can change by about 1 / max(b)
+    # per step. Avoid estimating the length from one tiny final interval.
+    steps = float(b[-8:].max(axis=1).min()) * float(upper[-1])
+    if steps < minimum_steps:
+        return count
+    # A tight cap just before the endpoint can make the request infeasible.
+    # Check those intersections in order to avoid a speculative full pass.
+    preview = int(min(count, steps / 2.0))
+    if caps[-preview:].min() < upper[-1]:
+        return count
+    # Allow for a longer ramp. The caller continues from the exact
+    # bounds at the split even if this estimate falls short.
+    start = int(max(0.0, count - 2 * steps))
+    a, b, caps = a[start:], b[start:], caps[start:]
+    coupled, all_coupled = coupled[start:], all_coupled[start:]
+    lower, upper = lower[start:], upper[start:]
+    # For a < 0, -lo_x = min(0, min((-1 - b * (-lo_y)) / a)).
+    # Negating the lower bounds gives the same recurrence as for the
+    # upper bounds. Restore positive zeros where rest is reachable.
+    lower[-1] = -upper[-1]
+    _backward_maxima(a, b, np.zeros_like(caps), coupled, all_coupled, lower)
+    np.abs(lower, out=lower)
+    if (
+        not np.isfinite(lower).all()
+        or (1.0 - inverse_cap[start:] * lower[1:] < -1e-12).any()
+    ):
+        return count
+    # For nonnegative a, the smallest successor speed squared gives
+    # the least restrictive cap. The rest case is already in caps.
+    mixed_rows = np.flatnonzero((~all_coupled) & (lower[1:] > 0.0))
+    if mixed_rows.size:
+        caps = caps.copy()
+        for block in _interval_blocks(mixed_rows.size, a.shape[1]):
+            rows = mixed_rows[block]
+            aa = a[rows]
+            rhs = 1.0 - b[rows] * lower[rows + 1, None]
+            if ((aa == 0.0) & (rhs < -1e-12)).any():
+                return count
+            caps[rows] = np.minimum(caps[rows], _transition_limits(rhs, aa, aa > 0.0))
+            if (caps[rows] < 0.0).any():
+                return count
+    _backward_maxima(a, b, caps, coupled, all_coupled, upper)
+    # A small inversion can require lifting hi to lo. Defer any such
+    # repairs and all error reporting to the ordered intersections.
+    if np.isfinite(upper).all() and (lower <= upper).all():
+        return start
+    return count
+
+
 def _controllable_bounds(
     a: np.ndarray,
     b: np.ndarray,
@@ -676,7 +757,11 @@ def _controllable_bounds(
     upper[-1] = end_x
     lower = None
     if end_x > 0.0:
-        lower = np.zeros_like(upper)
+        lower = np.empty_like(upper)
+        prefix = _moving_bounds(
+            a, b, inverse_cap, caps, coupled, all_coupled, lower, upper
+        )
+        lower[:prefix] = 0.0
         lower[-1] = end_x
         while prefix and lower[prefix] > 0.0:
             index = prefix - 1
@@ -698,39 +783,18 @@ def _controllable_bounds(
     # Once the successor includes rest, x = y = 0 makes rest feasible at
     # every earlier node as well. For a >= 0, y = 0 is least restrictive.
     # Negative a couples x to the successor's upper bound.
-    a, b, caps = a[:prefix], b[:prefix], caps[:prefix]
-    coupled = coupled[:prefix]
-    all_coupled = all_coupled[:prefix]
-    if not coupled.any():
-        if not np.isfinite(caps).all():
-            index = int(np.flatnonzero(~np.isfinite(caps))[-1])
-            raise ValueError(f"path is infeasible near gridpoint {index}")
-        upper[:prefix] = caps
-        return lower, upper
-    if all_coupled.all():
-        coupled = None
-    guess, _ = _batch_limits(a, b, coupled, caps, upper[: prefix + 1], forward=False)
-    # A changed successor affects only its predecessors up to the next
-    # exact match. Skip the runs already checked by the batch.
-    matched = (upper[:prefix] == guess) & np.isfinite(guess) & (guess >= 0.0)
-    index = prefix
-    for start in np.flatnonzero(~matched)[::-1]:
-        if start >= index:
-            continue
-        index = int(start)
-        value = upper[index]
-        while True:
-            if not isfinite(value) or value < 0.0:
-                raise ValueError(f"path is infeasible near gridpoint {index}")
-            if index == 0 or value == guess[index]:
-                break
-            index -= 1
-            mask = None if all_coupled[index] else coupled[index]
-            before = _transition_limits(
-                -1.0 - b[index] * upper[index + 1], a[index], mask
-            )
-            value = min(caps[index], before)
-            upper[index] = value
+    _backward_maxima(
+        a[:prefix],
+        b[:prefix],
+        caps[:prefix],
+        coupled[:prefix],
+        all_coupled[:prefix],
+        upper[: prefix + 1],
+    )
+    invalid = (upper[:prefix] < 0.0) | ~np.isfinite(upper[:prefix])
+    if invalid.any():
+        index = int(np.flatnonzero(invalid)[-1])
+        raise ValueError(f"path is infeasible near gridpoint {index}")
     return lower, upper
 
 

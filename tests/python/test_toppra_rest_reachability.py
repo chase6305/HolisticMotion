@@ -76,14 +76,15 @@ def test_rest_solver_matches_general_controllable_intervals(
     "end_speed",
     [0.125, np.nextafter(0.5, 0.0), 0.5, np.nextafter(0.5, 1.0), 0.75, 1.0],
 )
-def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
+@pytest.mark.parametrize("nodes", [17, 257])
+def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed, nodes):
     # Across the unit path, x can increase by 2 * 0.125. An end speed above
     # 0.5 needs a positive lower bound all the way back to the first node.
     args = ([[0.0], [0.5], [1.0]], [1.0], [0.125])
     options = {
         "start_path_velocity": end_speed,
         "end_path_velocity": end_speed,
-        "gridpoints": np.linspace(0.0, 1.0, 17),
+        "gridpoints": np.linspace(0.0, 1.0, nodes),
     }
     actual = ToppraTrajectory(*args, **options).result
     expected = _GeneralTrajectory(*args, **options).result
@@ -93,6 +94,58 @@ def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
         options["start_path_velocity"] = 0.0
         with pytest.raises(ValueError, match="start velocity cannot reach"):
             ToppraTrajectory(*args, **options)
+
+
+def test_moving_suffix_checks_positive_and_zero_coefficients():
+    # At y = 1/2, x + y <= 1 tightens the final incoming speed.
+    # The last strip constrains y alone, including its feasibility tolerance.
+    b = np.tile([256.0, 128.0, 128.0], (256, 1))
+    a = -b
+    a[-1, 1:] = 1.0, 0.0
+    b[-1, 1:] = 1.0, np.nextafter(2.0, np.inf)
+    inverse_cap = np.full(len(a), 0.25)
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 0.0, 0.5
+    actual = ToppraTrajectory._solve_intervals(*args)
+    assert actual[-2] == 0.5
+    np.testing.assert_array_equal(actual, solve_intervals(*args))
+
+    b[-1, -1] = 2.0 + 1e-8
+    projected = _projection_caps(a, b, inverse_cap)
+    for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
+        with pytest.raises(ValueError, match="infeasible near gridpoint 255"):
+            solve(a, b, inverse_cap, projected, 0.0, 0.5)
+
+
+def test_moving_suffix_reconciles_roundoff_before_propagating_tighter_caps():
+    # With 81 steps left, x must be at least 1/2 - 81/256. The vertical
+    # strip puts its upper bound just below this value.
+    b = np.tile([256.0, 128.0], (256, 1))
+    a = -b
+    a[175, 1] = np.nextafter(256.0 / 47.0, np.inf)
+    b[175, 1] = 0.0
+    inverse_cap = np.full(len(a), 0.25)
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 0.0, 0.5
+    actual = ToppraTrajectory._solve_intervals(*args)
+    assert actual[175] == 47.0 / 256.0
+    np.testing.assert_array_equal(actual, solve_intervals(*args))
+
+
+def test_moving_suffix_continues_when_rest_is_still_out_of_reach():
+    # The 12 final intervals allow much faster acceleration than the
+    # preceding intervals. A positive minimum extends to the first node.
+    b = np.full((256, 1), 2048.0)
+    b[-12:] = 128.0
+    a = -b
+    inverse_cap = np.full(len(a), 0.25)
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 0.5, 0.5
+    np.testing.assert_array_equal(
+        ToppraTrajectory._solve_intervals(*args), solve_intervals(*args)
+    )
+    with pytest.raises(ValueError, match="start velocity cannot reach"):
+        ToppraTrajectory._solve_intervals(a, b, inverse_cap, projected, 0.0, 0.5)
 
 
 def test_independent_velocity_caps_round_only_the_incoming_side():
