@@ -303,6 +303,31 @@ def test_short_first_chord_keeps_representable_joint_acceleration(clock, sign):
     )
 
 
+@pytest.mark.parametrize(
+    "length,clock", [(2.0**507, 1.0), (2.0**600, 1.0), (2.0**507, 2.0**-784)]
+)
+def test_short_first_chord_retains_motion_between_timing_nodes(length, clock):
+    first = 2.0**-36
+    velocity = length * clock
+    acceleration = velocity * clock
+    trajectory = ToppraTrajectory(
+        [[0.0], [first], [length]],
+        [velocity],
+        [acceleration],
+        gridpoints=[0.0, 0.5, 1.0],
+    )
+    fraction = np.array([2.0**-32, 0.25, 0.5, 0.75])
+    times = fraction * trajectory.result.times[1]
+    # Constant acceleration from rest covers f**2 of the first chord.
+    with np.errstate(all="raise"):
+        q, dq, _ = trajectory.sample(times)
+    np.testing.assert_allclose(q[:, 0] / first, fraction**2, rtol=2e-14, atol=0.0)
+    np.testing.assert_allclose(dq[:, 0], acceleration * times, rtol=2e-14, atol=0.0)
+    single = trajectory.sample(times[0])
+    np.testing.assert_array_equal(single[0][0], q[0])
+    np.testing.assert_array_equal(single[1][0], dq[0])
+
+
 def test_short_first_chord_preserves_both_terms_of_curved_acceleration():
     length = 2.0**499
     points = [

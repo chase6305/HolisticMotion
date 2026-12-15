@@ -37,6 +37,7 @@ _LARGE_GEOMETRY = np.sqrt(np.finfo(float).max) / 16.0
 _SMALL_GEOMETRY = np.finfo(float).tiny / np.finfo(float).eps
 _SMALL_COORDINATE_UNIT = 2.0**-128
 _END_DISTANCE = sqrt(np.finfo(float).eps)
+_GRID_ROUNDOFF = 8.0 * np.finfo(float).eps
 _TRANSITION_ROUNDOFF = 8.0 * np.finfo(float).eps
 _PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
 
@@ -1330,7 +1331,7 @@ class ToppraTrajectory:
             right = waypoint_s[np.minimum(insertion, waypoint_s.size - 1)]
             distance = np.minimum(np.abs(grid - left), np.abs(grid - right))
             grid = np.unique(
-                np.concatenate((grid[distance > 8.0 * np.finfo(float).eps], waypoint_s))
+                np.concatenate((grid[distance > _GRID_ROUNDOFF], waypoint_s))
             )
         self._grid = grid
         self._speed_scale = 1.0
@@ -2660,8 +2661,16 @@ class ToppraTrajectory:
                 return None, speed, np.full(speed.shape, accel), terminal, slow, tail
             speed[rows] += change
             elapsed[rows] = 0.0
-        s = start + speed * elapsed + 0.5 * accel * np.square(elapsed)
-        speed += accel * elapsed
+        if self._grid[1] <= _GRID_ROUNDOFF:
+            # A genuine knot can be closer to zero than the grid snapping
+            # tolerance. Its scaled elapsed time can square to zero even
+            # when the displacement from rest is representable.
+            change = accel * elapsed
+            s = start + speed * elapsed + 0.5 * change * elapsed
+            speed += change
+        else:
+            s = start + speed * elapsed + 0.5 * accel * np.square(elapsed)
+            speed += accel * elapsed
         if single:
             s = min(max(s, start), self._grid[node + 1])
             speed = max(speed, 0.0)
@@ -2731,16 +2740,18 @@ class ToppraTrajectory:
             # even with unscaled spline coefficients. In that case q_s * u
             # can overflow in solver units, while u alone can round to zero
             # in physical units. Combine the factors of each term by exponent.
-            combine_units = (
-                coordinate_scale is None and self._normalized_acceleration_constraints
-            )
-            if combine_units:
-                speed *= self._speed_scale
-            velocity = np.multiply(first, speed, out=velocity)
-            if combine_units:
+            if coordinate_scale is None and self._normalized_acceleration_constraints:
+                if velocity is None:
+                    velocity = np.empty_like(first)
+                velocity[:] = _scale_units(first, speed, self._speed_scale, 1)
+                # Only restore path speed after computing joint velocity.
+                # The former may underflow even when the latter is normal.
+                with np.errstate(under="ignore"):
+                    speed *= self._speed_scale
                 acceleration[:] = _scale_units(acceleration, 1.0, speed, 2)
                 first = _scale_units(first, accel, self._speed_scale, 2)
             else:
+                velocity = np.multiply(first, speed, out=velocity)
                 if coordinate_scale is None:
                     acceleration *= np.square(speed)
                 else:
