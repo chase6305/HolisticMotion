@@ -290,6 +290,31 @@ def test_validation_checks_both_strip_sides_and_both_velocity_caps(
         )
 
 
+def test_validation_uses_the_scaled_tolerance_above_the_absolute_floor():
+    # The first residual exceeds 1e-10, but the products give enough
+    # relative tolerance. The second one also exceeds that larger bound.
+    a = np.array([[-100.0]])
+    b = np.array([[101.0 + 5e-9]])
+    inverse_cap = np.zeros(1)
+    validate = ToppraTrajectory._validate_speed_profile
+    assert validate(a, b, inverse_cap, np.ones(2)).size == 0
+    b[0, 0] = 101.0 + 2e-8
+    with pytest.raises(RuntimeError, match="violates interval constraints"):
+        validate(a, b, inverse_cap, np.ones(2))
+
+
+def test_validation_keeps_the_physical_check_threshold_at_a_block_boundary():
+    # A product of exactly 1e5 still has tolerance 1e-5. The next float
+    # requires a physical check even though the two products cancel.
+    b = np.full((129, 128), np.nextafter(1e5, 0.0))
+    b[-2, -1] = 1e5
+    b[-1, -1] = np.nextafter(1e5, np.inf)
+    conditioned = ToppraTrajectory._validate_speed_profile(
+        -b, b, np.zeros(len(b)), np.ones(len(b) + 1)
+    )
+    np.testing.assert_array_equal(conditioned, [128])
+
+
 def test_conditioned_acceleration_residual_defers_to_physical_check():
     a = np.array([[-1e8, 2.0]])
     b = np.array([[1e8, 0.0]])

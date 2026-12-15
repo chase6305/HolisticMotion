@@ -1654,13 +1654,27 @@ class ToppraTrajectory:
         for rows in _interval_blocks(len(a), a.shape[1]):
             left = a[rows] * x[:-1][rows, None]
             right = b[rows] * x[1:][rows, None]
+            # Every strip allows at least 1e-10 of residual. If both terms
+            # stay below 1e5 the scaled tolerance cannot exceed 1e-5, so
+            # no row in this block needs a physical-unit check either.
+            if (
+                left.dtype == right.dtype == np.float64
+                and np.abs(left).max() < 1e5
+                and np.abs(right).max() < 1e5
+            ):
+                magnitude = left + right
+                np.abs(magnitude, out=magnitude)
+                within = magnitude.max() - 1.0 <= 1e-10
+                del magnitude
+                if within:
+                    continue
             tolerance = 1e-10 * np.maximum(1.0, np.maximum(np.abs(left), np.abs(right)))
             largest = np.max(tolerance, initial=0.0)
             if not isfinite(largest):
                 raise RuntimeError("TOPPRA forward pass violates interval constraints")
             residual = np.abs(left + right) - 1.0
-            if np.any(residual > tolerance):
-                failures = residual > tolerance
+            failures = residual > tolerance
+            if failures.any():
                 if violated is None:
                     violated = []
                 violated.append(rows.start + np.flatnonzero(np.any(failures, axis=1)))
@@ -1670,6 +1684,7 @@ class ToppraTrajectory:
                 conditioned.append(
                     rows.start + np.flatnonzero(np.any(tolerance > 1e-5, axis=1))
                 )
+            del residual, tolerance, failures
         result = np.concatenate(conditioned) if conditioned else np.empty(0, dtype=int)
         if violated is not None:
             if result.size == 0:
