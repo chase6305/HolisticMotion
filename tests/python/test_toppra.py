@@ -381,10 +381,8 @@ def test_toppra_custom_grid_snapping_preserves_short_spline_segments():
 def test_numpy_projection_matches_general_half_plane_elimination(
     dof, zero_coefficients, scale
 ):
-    from holistic_motion.trajectory.toppra import (
-        _IntervalConstraints,
-        _projection_caps,
-    )
+    from holistic_motion.trajectory.toppra import _projection_caps
+    from toppra_reference import projection_cap
 
     generator = np.random.default_rng(20261014 + dof)
     aa = scale * generator.normal(size=(10, 3 * dof))
@@ -395,9 +393,7 @@ def test_numpy_projection_matches_general_half_plane_elimination(
     velocity_cap = scale * generator.uniform(0.1, 2.0, size=(10, 1))
     a = np.concatenate((aa, -aa, velocity_cap, np.zeros_like(velocity_cap)), axis=1)
     b = np.concatenate((bb, -bb, np.zeros_like(velocity_cap), velocity_cap), axis=1)
-    expected = np.array(
-        [_IntervalConstraints(left, right).cap for left, right in zip(a, b)]
-    )
+    expected = np.array([projection_cap(left, right) for left, right in zip(a, b)])
     np.testing.assert_allclose(_projection_caps(a, b), expected, rtol=1e-12, atol=0.0)
 
 

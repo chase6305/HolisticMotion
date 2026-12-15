@@ -203,66 +203,71 @@ def _intersect_bounds(
 
     positive = coefficients > 0.0
     negative = coefficients < 0.0
-    if np.any((coefficients == 0.0) & (rhs < -1e-12)):
+    if ((coefficients == 0.0) & (rhs < -1e-12)).any():
         return 1.0, 0.0
     lower = max(
-        lower, float(np.max(rhs[negative] / coefficients[negative], initial=-np.inf))
+        lower, float((rhs[negative] / coefficients[negative]).max(initial=-np.inf))
     )
     upper = min(
-        upper, float(np.min(rhs[positive] / coefficients[positive], initial=np.inf))
+        upper, float((rhs[positive] / coefficients[positive]).min(initial=np.inf))
     )
     return lower, upper
 
 
-class _IntervalConstraints:
-    """Half-planes ``a * x + b * y <= 1`` for adjacent squared speeds."""
+def _pack_constraints(a, b, mask):
+    # Boolean selection keeps each interval's constraints in their original
+    # order. Offsets delimit the variable-length rows without Python objects.
+    offsets = np.concatenate(([0], np.cumsum(np.count_nonzero(mask, axis=1))))
+    return a[mask], b[mask], offsets
 
-    def __init__(
-        self, a: np.ndarray, b: np.ndarray, *, cap: float | None = None
-    ) -> None:
-        if not np.isfinite(a).all() or not np.isfinite(b).all():
-            raise ValueError("path speed constraints must be finite")
-        self.a, self.b = a, b
-        self.positive = b > 0.0
-        self.negative = b < 0.0
-        if cap is not None:
-            self.cap = float(cap)
-            return
-        # Eliminate y by comparing each lower bound on y with each upper
-        # bound. These pairs do not depend on the next controllable interval,
-        # so compute their cap on x once, without iterative feasibility probes.
-        coefficients = (
-            a[self.negative, None] * b[self.positive]
-            - b[self.negative, None] * a[self.positive]
-        )
-        rhs = b[self.positive] - b[self.negative, None]
-        # rhs is positive, so only positive coefficients can constrain x >= 0.
-        mask = coefficients > 0.0
-        self.cap = float(np.min(rhs[mask] / coefficients[mask], initial=np.inf))
 
-    def project(self, lower: float, upper: float) -> tuple[float, float]:
-        """All x >= 0 that can reach some y in [lower, upper]."""
+def _controllable_bounds(
+    a: np.ndarray, b: np.ndarray, projected: np.ndarray, end_x: float
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """Propagate controllable squared-speed intervals from the end of the path."""
 
-        rhs = np.ones_like(self.a)
-        rhs[self.positive] -= self.b[self.positive] * lower
-        rhs[self.negative] -= self.b[self.negative] * upper
-        return _intersect_bounds(self.a, rhs, 0.0, self.cap)
+    prefix = len(a)
+    upper = np.empty(prefix + 1)
+    upper[-1] = end_x
+    lower = None
+    if end_x > 0.0:
+        lower = np.zeros_like(upper)
+        lower[-1] = end_x
+        while prefix and lower[prefix] > 0.0:
+            index = prefix - 1
+            # For a*x + b*y <= 1, intersect x with the least restrictive
+            # endpoint of y. Pair elimination already accounts for coupled
+            # lower and upper bounds on y.
+            bb = b[index]
+            rhs = 1.0 - bb * np.where(bb > 0.0, lower[prefix], upper[prefix])
+            lo, hi = _intersect_bounds(a[index], rhs, 0.0, projected[index])
+            if not (isfinite(lo) and isfinite(hi)) or lo > hi + 1e-12 * max(
+                abs(lo), abs(hi)
+            ):
+                raise ValueError(f"path is infeasible near gridpoint {index}")
+            lower[index], upper[index] = lo, max(lo, hi)
+            prefix = index
+        if not prefix:
+            return lower, upper
 
-    def reachable(self, x: float, lower: float, upper: float) -> tuple[float, float]:
-        product = self.a * x
-        # At a projected boundary, 1 - a*x can lose its significant digits.
-        # Dividing that residual by a near-zero b otherwise amplifies a few
-        # rounding bits into a spurious empty interval. Apply the tolerance to
-        # the dimensionless half-plane residual before dividing, not to the
-        # resulting speed bounds; keep small nonzero coefficients intact.
-        # Residuals indistinguishable from zero stay zero, including at stops.
-        rounding = 8.0 * np.finfo(float).eps * np.maximum(1.0, np.abs(product))
-        residual = 1.0 - product
-        rhs = residual + rounding
-        if lower == 0.0:
-            stop = (np.abs(residual) <= rounding) & (np.abs(self.b) * upper > rounding)
-            rhs[stop] = 0.0
-        return _intersect_bounds(self.b, rhs, lower, upper)
+    # Once the successor includes rest, x = y = 0 makes rest feasible at
+    # every earlier node as well. For b >= 0 choose y = 0, so only the
+    # largest positive a constrains x. Negative b couples x to the next cap.
+    a, b = a[:prefix], b[:prefix]
+    fixed = np.where(b >= 0.0, a, 0.0).max(axis=1, initial=0.0)
+    caps = np.divide(1.0, fixed, out=np.full_like(fixed, np.inf), where=fixed > 0.0)
+    np.minimum(caps, projected[:prefix], out=caps)
+    back_a, back_b, offsets = _pack_constraints(a, b, (a > 0.0) & (b < 0.0))
+    for index in range(prefix - 1, -1, -1):
+        begin, end = offsets[index], offsets[index + 1]
+        cap = caps[index]
+        if begin < end:
+            bounds = (1.0 - back_b[begin:end] * upper[index + 1]) / back_a[begin:end]
+            cap = min(cap, float(bounds.min()))
+        if not isfinite(cap) or cap < 0.0:
+            raise ValueError(f"path is infeasible near gridpoint {index}")
+        upper[index] = cap
+    return lower, upper
 
 
 def _velocity_projection_caps(aa, bb, velocity):
@@ -1070,15 +1075,7 @@ class ToppraTrajectory:
             x = self._solve_linear(a, b, start_x, end_x)
         else:
             projected = _projection_caps(a, b)
-            if end_velocity == 0.0:
-                x = self._solve_to_rest(a, b, projected, start_x)
-            else:
-                constraints = [
-                    _IntervalConstraints(left, right, cap=cap)
-                    for left, right, cap in zip(a, b, projected)
-                ]
-                x = self._solve_general(constraints, start_x, end_x)
-                del constraints
+            x = self._solve_intervals(a, b, projected, start_x, end_x)
             del projected
         ds = np.diff(self._grid)
         conditioned = self._validate_speed_profile(a, b, x)
@@ -1439,95 +1436,59 @@ class ToppraTrajectory:
             "path timing is not numerically resolvable; adjust gridpoints or waypoint spacing"
         )
 
-    def _solve_to_rest(
-        self, a: np.ndarray, b: np.ndarray, projected: np.ndarray, start_x: float
+    @staticmethod
+    def _solve_intervals(
+        a: np.ndarray,
+        b: np.ndarray,
+        projected: np.ndarray,
+        start_x: float,
+        end_x: float,
     ) -> np.ndarray:
-        # Rest satisfies every half-plane. With a zero terminal speed, each
-        # backward controllable interval therefore has lower bound zero.
-        # Keep only its upper bound, including for a nonzero initial speed.
-        positive_a = a > 0.0
-        fixed = positive_a & (b >= 0.0)
-        reciprocal = np.divide(1.0, a, out=np.full_like(a, np.inf), where=fixed)
-        zero_cap = np.minimum(projected, np.min(reciprocal, axis=1, initial=np.inf))
-        del reciprocal, fixed
-
-        # Pack variable-length rows once. Boolean selection preserves each
-        # row's constraint order while avoiding per-interval objects and
-        # repeated small allocations during preparation.
-        coupled = positive_a & (b < 0.0)
-        back_a, back_b = a[coupled], b[coupled]
-        back_offsets = np.concatenate(
-            ([0], np.cumsum(np.count_nonzero(coupled, axis=1)))
-        )
-        positive_b = b > 0.0
-        forward_a, forward_b = a[positive_b], b[positive_b]
-        forward_offsets = np.concatenate(
-            ([0], np.cumsum(np.count_nonzero(positive_b, axis=1)))
-        )
-        del positive_a, coupled, positive_b
-
-        controllable = np.zeros(self._grid.size)
-        for index in range(a.shape[0] - 1, -1, -1):
-            begin, end = back_offsets[index], back_offsets[index + 1]
-            cap = min(
-                zero_cap[index],
-                float(
-                    np.min(
-                        (1.0 - back_b[begin:end] * controllable[index + 1])
-                        / back_a[begin:end],
-                        initial=np.inf,
-                    )
-                ),
-            )
-            if not np.isfinite(cap) or cap < 0.0:
-                raise ValueError(f"path is infeasible near gridpoint {index}")
-            controllable[index] = cap
-        if start_x > controllable[0] + 1e-12 * max(start_x, controllable[0]):
+        lower, upper = _controllable_bounds(a, b, projected, end_x)
+        start_min = 0.0 if lower is None else lower[0]
+        tolerance = 1e-12 * max(start_x, start_min, upper[0])
+        if start_x < start_min - tolerance or start_x > upper[0] + tolerance:
             raise ValueError("start velocity cannot reach the requested end velocity")
-        x = np.empty_like(self._grid)
+
+        positive = b > 0.0
+        max_stop_a = np.where(positive, a, 0.0).max(axis=1, initial=0.0)
+        if lower is None:
+            forward_a, forward_b, offsets = _pack_constraints(a, b, positive)
+        del positive
+        x = np.empty_like(upper)
         x[0] = start_x
         rounding_eps = 8.0 * np.finfo(float).eps
-        for index in range(a.shape[0]):
-            begin, end = forward_offsets[index], forward_offsets[index + 1]
-            aa, bb = forward_a[begin:end], forward_b[begin:end]
-            upper = controllable[index + 1]
+        for index in range(len(a)):
+            hi = upper[index + 1]
+            if lower is None:
+                begin, end = offsets[index], offsets[index + 1]
+                aa, bb = forward_a[begin:end], forward_b[begin:end]
+                lo = 0.0
+            else:
+                aa, bb = a[index], b[index]
+                lo = lower[index + 1]
             product = aa * x[index]
+            # Apply rounding before division so a tiny coefficient cannot
+            # amplify a dimensionless residual at a projected boundary.
             rounding = rounding_eps * np.maximum(1.0, np.abs(product))
             residual = 1.0 - product
-            # A roundoff-only residual must preserve an exact stop, except
-            # when b*y itself is negligible over the whole reachable range.
-            stop = (np.abs(residual) <= rounding) & (bb * upper > rounding)
-            rhs = np.where(stop, 0.0, residual + rounding)
-            x[index + 1] = max(0.0, min(upper, float(np.min(rhs / bb, initial=np.inf))))
-        return x
-
-    def _solve_general(
-        self, constraints: list[_IntervalConstraints], start_x: float, end_x: float
-    ) -> np.ndarray:
-        controllable = np.empty((self._grid.size, 2))
-        controllable[-1] = (end_x, end_x)
-        for index in range(len(constraints) - 1, -1, -1):
-            lo, hi = constraints[index].project(*controllable[index + 1])
-            if not (isfinite(lo) and isfinite(hi)) or lo > hi + 1e-12 * max(
-                abs(lo), abs(hi)
-            ):
-                raise ValueError(f"path is infeasible near gridpoint {index}")
-            controllable[index] = (lo, max(lo, hi))
-        tolerance = 1e-12 * max(start_x, *np.abs(controllable[0]))
-        if (
-            start_x < controllable[0, 0] - tolerance
-            or start_x > controllable[0, 1] + tolerance
-        ):
-            raise ValueError("start velocity cannot reach the requested end velocity")
-
-        x = np.empty_like(self._grid)
-        x[0] = start_x
-        for index, interval in enumerate(constraints):
-            lower, upper = controllable[index + 1]
-            low, high = interval.reachable(x[index], lower, upper)
-            if low > high + 1e-12 * max(abs(low), abs(high)):
-                raise RuntimeError(f"TOPPRA forward pass failed at gridpoint {index}")
-            x[index + 1] = np.clip(high, lower, upper)
+            rhs = residual + rounding
+            # Only a positive b can force an upper bound of zero. If even
+            # its largest a*x falls short of one, no stop mask is needed.
+            if lo == 0.0 and max_stop_a[index] * x[index] >= 1.0 - rounding_eps:
+                stop = (np.abs(residual) <= rounding) & (np.abs(bb) * hi > rounding)
+                rhs[stop] = 0.0
+            if lower is None:
+                reachable = min(hi, float((rhs / bb).min(initial=np.inf)))
+            else:
+                # Preserve both forward feasibility checks for a moving
+                # terminal boundary, including on the zero-lower-bound prefix.
+                minimum, reachable = _intersect_bounds(bb, rhs, lo, hi)
+                if minimum > reachable + 1e-12 * max(abs(minimum), abs(reachable)):
+                    raise RuntimeError(
+                        f"TOPPRA forward pass failed at gridpoint {index}"
+                    )
+            x[index + 1] = max(lo, reachable)
         return x
 
     def sample(

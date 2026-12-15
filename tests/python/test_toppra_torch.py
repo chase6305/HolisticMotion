@@ -486,8 +486,8 @@ def test_complex_sample_times_and_numpy_limits_are_rejected(device):
 def test_symmetric_projection_matches_general_half_plane_elimination(
     device, dof, zero_coefficients
 ):
-    from holistic_motion.trajectory.toppra import _IntervalConstraints
     from holistic_motion.trajectory.toppra_torch import _projection_caps
+    from toppra_reference import projection_cap
 
     generator = np.random.default_rng(53 + dof)
     aa = generator.normal(size=(2, 5, 3 * dof))
@@ -500,7 +500,7 @@ def test_symmetric_projection_matches_general_half_plane_elimination(
     right = np.concatenate((bb, -bb, np.zeros_like(cap), cap), axis=-1)
     expected = np.array(
         [
-            [_IntervalConstraints(a, b).cap for a, b in zip(row_a, row_b)]
+            [projection_cap(a, b) for a, b in zip(row_a, row_b)]
             for row_a, row_b in zip(left, right)
         ]
     )

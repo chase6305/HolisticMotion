@@ -3,24 +3,20 @@
 import numpy as np
 import pytest
 from holistic_motion.trajectory import ToppraTrajectory
-from holistic_motion.trajectory.toppra import _IntervalConstraints
+from toppra_reference import solve_intervals
 
 
-class _GeneralToRest(ToppraTrajectory):
-    def _solve_to_rest(self, a, b, projected, start_x):
-        constraints = [
-            _IntervalConstraints(left, right, cap=cap)
-            for left, right, cap in zip(a, b, projected)
-        ]
-        return self._solve_general(constraints, start_x, 0.0)
+class _GeneralTrajectory(ToppraTrajectory):
+    _solve_intervals = staticmethod(solve_intervals)
 
 
 @pytest.mark.parametrize("seed,dof,count", [(19, 1, 3), (57, 2, 4), (81, 7, 12)])
 @pytest.mark.parametrize("grid_kind", ["uniform", "clustered", "default"])
 @pytest.mark.parametrize("coordinate,clock", [(1.0, 1.0), (1e200, 1e-80), (1e-6, 1e6)])
 @pytest.mark.parametrize("start_speed", [0.0, 0.01])
+@pytest.mark.parametrize("end_speed", [0.0, 0.001])
 def test_rest_solver_matches_general_controllable_intervals(
-    seed, dof, count, grid_kind, coordinate, clock, start_speed
+    seed, dof, count, grid_kind, coordinate, clock, start_speed, end_speed
 ):
     generator = np.random.default_rng(seed)
     points = generator.normal(size=(count, dof))
@@ -28,7 +24,11 @@ def test_rest_solver_matches_general_controllable_intervals(
         points[:, -1] = 0.4
     velocity = generator.uniform(0.8, 1.5, dof)
     acceleration = generator.uniform(2.0, 4.0, dof)
-    options = {"start_path_velocity": start_speed * clock, "grid_size": 65}
+    options = {
+        "start_path_velocity": start_speed * clock,
+        "end_path_velocity": end_speed * clock,
+        "grid_size": 65,
+    }
     if grid_kind == "uniform":
         options["gridpoints"] = np.linspace(0.0, 1.0, 65)
     elif grid_kind == "clustered":
@@ -41,7 +41,7 @@ def test_rest_solver_matches_general_controllable_intervals(
         ((acceleration * coordinate) * clock) * clock,
     )
     actual = ToppraTrajectory(*arguments, **options)
-    reference = _GeneralToRest(*arguments, **options)
+    reference = _GeneralTrajectory(*arguments, **options)
     np.testing.assert_array_equal(actual.result.gridpoints, reference.result.gridpoints)
     np.testing.assert_allclose(
         actual.result.path_speeds / clock,
@@ -58,7 +58,9 @@ def test_rest_solver_matches_general_controllable_intervals(
     assert actual.result.path_speeds[0] == pytest.approx(
         start_speed * clock, rel=4.0 * np.finfo(float).eps, abs=0.0
     )
-    assert actual.result.path_speeds[-1] == 0.0
+    assert actual.result.path_speeds[-1] == pytest.approx(
+        end_speed * clock, rel=4.0 * np.finfo(float).eps, abs=0.0
+    )
     fractions = np.linspace(0.0037, 0.9961, 301)
     motion = actual.sample(fractions * actual.duration)
     expected = reference.sample(fractions * reference.duration)
@@ -67,3 +69,39 @@ def test_rest_solver_matches_general_controllable_intervals(
         for _ in range(order):
             value, target = value / clock, target / clock
         np.testing.assert_allclose(value, target, rtol=2e-9, atol=2e-10)
+
+
+@pytest.mark.parametrize(
+    "end_speed",
+    [0.125, np.nextafter(0.5, 0.0), 0.5, np.nextafter(0.5, 1.0), 0.75, 1.0],
+)
+def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
+    # Across the unit path, x can increase by 2 * 0.125. An end speed above
+    # 0.5 needs a positive lower bound all the way back to the first node.
+    args = ([[0.0], [0.5], [1.0]], [1.0], [0.125])
+    options = {
+        "start_path_velocity": end_speed,
+        "end_path_velocity": end_speed,
+        "gridpoints": np.linspace(0.0, 1.0, 17),
+    }
+    actual = ToppraTrajectory(*args, **options).result
+    expected = _GeneralTrajectory(*args, **options).result
+    for name in ("path_speeds", "path_accelerations", "times"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+    if end_speed > 0.5 + 1e-12:
+        options["start_path_velocity"] = 0.0
+        with pytest.raises(ValueError, match="start velocity cannot reach"):
+            ToppraTrajectory(*args, **options)
+
+
+def test_moving_boundary_checks_forward_feasibility_on_the_rest_prefix():
+    # x + y <= 1 permits rest at the first two nodes. The start passes the
+    # initial relative tolerance, but no nonnegative y can follow it.
+    from holistic_motion.trajectory.toppra import _projection_caps
+
+    a = np.array([[1.0, -1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    b = np.array([[1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]])
+    projected = _projection_caps(a, b)
+    for solve in (solve_intervals, ToppraTrajectory._solve_intervals):
+        with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
+            solve(a, b, projected, 1.0 + 5e-13, 0.25)
