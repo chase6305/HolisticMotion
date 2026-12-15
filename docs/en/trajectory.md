@@ -104,8 +104,10 @@ interval to its right. At and beyond the final time it uses the exact last
 waypoint, the terminal path speed and the last interval's acceleration.
 At both endpoints it multiplies the physical path derivative by the
 requested path speed to obtain joint velocity.
-Reading the terminal state directly preserves small velocities and coordinates
-that can be lost when reconstructing them by subtraction.
+Just before the end, NumPy integrates backward from the terminal speed
+and evaluates the final polynomial relative to the last waypoint. This
+preserves a small remaining displacement even when the normalized path
+parameter would round to one.
 
 ## Differentiable CPU and CUDA timing
 

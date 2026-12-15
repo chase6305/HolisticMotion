@@ -153,6 +153,88 @@ def test_terminal_position_preserves_a_small_final_waypoint(points):
     np.testing.assert_array_equal(clamped[-1], points[-1])
 
 
+@pytest.mark.parametrize("end_speed", [0.0, 0.125])
+@pytest.mark.parametrize(
+    "curve,dof,scale", [(False, 1, 1e16), (True, 1, 1e16), (True, 8, 1e200)]
+)
+def test_samples_just_before_the_end_keep_the_remaining_motion(
+    curve, dof, scale, end_speed
+):
+    # The parameter can round to 1 while the remaining displacement in
+    # joint coordinates is still significant. For the symmetric cubic,
+    # q(1 + z) / scale = -3*z + 4*z**3 on the last segment.
+    points = np.full((3 if curve else 2, dof), 7.0)
+    points[:, -1] = [0.0, scale, 0.0] if curve else [scale, 1.0]
+    limits = np.full(dof, scale)
+    trajectory = ToppraTrajectory(
+        points, limits, 2.0 * limits, end_path_velocity=end_speed
+    )
+    end = trajectory.duration
+    step = end - trajectory.result.times[-2]
+    times = np.array([np.nextafter(end, 0.0), end - 1e-8 * end, end - 1e-4 * step])
+    u = trajectory.result.path_accelerations[-1]
+    dt = times - end
+    z = dt * (end_speed + 0.5 * u * dt)
+    rate = end_speed + u * dt
+    if curve:
+        slope = -3.0 + 12.0 * z**2
+        expected = (
+            z * (-3.0 + 4.0 * z**2) * scale,
+            slope * rate * scale,
+            (24.0 * z * rate**2 + slope * u) * scale,
+        )
+    else:
+        expected = 1.0 - scale * z, -scale * rate, np.full_like(z, -scale * u)
+
+    with np.errstate(all="raise"):
+        values = trajectory.sample(np.r_[end, times, 0.0, times[0], 2.0 * end])
+    single = trajectory.sample(times[0])
+    for order, (actual, target) in enumerate(zip(values, expected)):
+        np.testing.assert_allclose(actual[1:4, -1], target, rtol=2e-14, atol=0.0)
+        np.testing.assert_array_equal(actual[:, :-1], 7.0 if order == 0 else 0.0)
+        np.testing.assert_array_equal(single[order][0], actual[1])
+        np.testing.assert_array_equal(actual[-2], actual[1])
+        np.testing.assert_array_equal(actual[-1], actual[0])
+
+
+def test_remaining_distance_uses_the_local_time_unit_for_a_slow_stop():
+    rate = 2e-162
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            [[1e200], [0.0]], [1e200], [1e200], grid_size=2, start_path_velocity=rate
+        )
+        times = np.array(
+            [np.nextafter(trajectory.duration, 0.0), trajectory.duration * (1.0 - 1e-5)]
+        )
+        q, v, _ = trajectory.sample(times)
+        remaining = (trajectory.duration - times) / trajectory.duration
+    np.testing.assert_allclose(q[:, 0], 1e200 * remaining**2, rtol=2e-14, atol=0.0)
+    np.testing.assert_allclose(
+        v[:, 0], (-1e200 * rate) * remaining, rtol=2e-14, atol=0.0
+    )
+
+
+def test_clustered_terminal_nodes_keep_their_own_position_and_acceleration():
+    # The transition from the velocity cap to braking occurs inside this
+    # cluster. Each node must still use its own outgoing interval.
+    nodes = 1.0 - np.array([100, 10, 5, 3, 1, 0]) * 2.0**-47
+    trajectory = ToppraTrajectory(
+        [[1e16], [0.0]],
+        [0.75e16],
+        [2e16],
+        gridpoints=np.r_[0.0, 0.75, nodes],
+        start_path_velocity=0.75 - 1e-13,
+        end_path_velocity=0.75 - 1e-13,
+    )
+    result = trajectory.result
+    q, v, a = trajectory.sample(result.times[-len(nodes) :])
+    changes = result.path_accelerations[-(len(nodes) - 1) :]
+    assert changes[0] == 0.0 > changes[1] > changes[-1]
+    np.testing.assert_array_equal(q[:, 0], (1.0 - nodes) * 1e16)
+    np.testing.assert_array_equal(v[:, 0], -1e16 * result.path_speeds[-len(nodes) :])
+    np.testing.assert_array_equal(a[:, 0], -1e16 * np.r_[changes, changes[-1]])
+
+
 @pytest.mark.parametrize("unit", [2e-162, 1e-160])
 @pytest.mark.parametrize("start,end", [(1, 1), (0, 1), (1, 0), (1, 2)])
 def test_subnormal_squared_speeds_preserve_motion_within_one_interval(unit, start, end):
