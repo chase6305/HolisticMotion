@@ -79,10 +79,16 @@ The optional Torch API below adds differentiable CPU/CUDA execution.
 chord-length parameter. Both default to zero. NumPy preserves feasible
 requests without rescaling the final timing. If a positive speed rounds to
 zero when squared in solver units, construction raises `ValueError`.
+For very slow intervals, NumPy uses a local time unit to avoid squaring
+an elapsed time that would overflow. A path acceleration can round to zero
+in the result array while its contribution to a joint acceleration remains
+representable. Sampling retains this contribution.
 
 At an interior timing node, NumPy sampling uses the acceleration of the
 interval to its right. At and beyond the final time it uses the exact last
 waypoint, the terminal path speed and the last interval's acceleration.
+At both endpoints it multiplies the physical path derivative by the
+requested path speed to obtain joint velocity.
 Reading the terminal state directly preserves small velocities and coordinates
 that can be lost when reconstructing them by subtraction.
 

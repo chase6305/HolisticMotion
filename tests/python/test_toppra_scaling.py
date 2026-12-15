@@ -446,3 +446,22 @@ def test_boundary_representability_is_checked_in_solver_units():
     # Conversely the raw square may be normal and the normalized one zero.
     with pytest.raises(ValueError, match="boundary path velocity is not representable"):
         ToppraTrajectory([[0.0], [1.0]], [1e100], [2e200], end_path_velocity=1e-130)
+
+
+@pytest.mark.parametrize("clock,rate", [(1e-80, 0.012), (1e80, 0.5)])
+def test_scaled_boundary_speeds_survive_unit_conversion_exactly(clock, rate):
+    # Dividing by the solver speed unit and multiplying back changes one
+    # bit on this grid. The slope is one in physical units.
+    speed = rate * clock
+    trajectory = ToppraTrajectory(
+        [[0.0], [1.0]],
+        [clock],
+        [2.0 * clock**2],
+        grid_size=33,
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    np.testing.assert_array_equal(trajectory.result.path_speeds[[0, -1]], speed)
+    times = np.array([-1.0, 0.0, 1.0, 2.0]) * trajectory.duration
+    np.testing.assert_array_equal(trajectory.sample(times)[1], speed)
+    np.testing.assert_array_equal(trajectory.sample([trajectory.duration])[1], speed)

@@ -18,6 +18,11 @@ import numpy as np
 from .._validation import finite_scalar, real_array
 
 _MAX_PATH_SPEED = np.sqrt(np.finfo(float).max)
+# Below this speed, adjacent float64 speeds can have a subnormal
+# difference of squares. A binary shift keeps that difference normal
+# down to the smallest accepted speed (about 2**-537).
+_MIN_SPEED_SUM = 2.0 * np.sqrt(np.finfo(float).tiny / np.finfo(float).eps)
+_SLOW_SPEED_FACTOR = 2.0**64
 # The rounded reciprocal of the largest float is 2**-1024. Even equality
 # gives an infinite cap when inverted.
 _MIN_INVERSE_CAP = 1.0 / float(np.finfo(float).max)
@@ -1047,13 +1052,13 @@ class ToppraTrajectory:
             # Squaring large coordinates can overflow a representable norm.
             # Preserve the ordinary path and use scaled norms only when needed.
             scale = np.max(np.abs(delta), axis=1)
-            normalized = np.divide(
-                delta,
-                scale[:, None],
-                out=np.zeros_like(delta),
-                where=scale[:, None] > 0,
-            )
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", under="ignore"):
+                normalized = np.divide(
+                    delta,
+                    scale[:, None],
+                    out=np.zeros_like(delta),
+                    where=scale[:, None] > 0,
+                )
                 lengths = np.linalg.norm(normalized, axis=1) * scale
             del normalized, scale
         del delta
@@ -1123,6 +1128,16 @@ class ToppraTrajectory:
         # Sampling uses the validated grid and evaluates derivatives on demand.
         self._grid = self._result.gridpoints
         coordinate_scale = self._path_model._coefficient_scale
+        self._boundary_velocity = None
+        if (self._speed_scale != 1.0 or coordinate_scale is not None) and (
+            start_path_velocity or end_path_velocity
+        ):
+            # Avoid a round trip through the solver units when sampling
+            # at either prescribed boundary.
+            with np.errstate(under="ignore"):
+                self._boundary_velocity = (
+                    q_s[[0, -1]] * self._result.path_speeds[[0, -1], None]
+                )
         if coordinate_scale is not None:
             factors = []
             # Stationary columns have a unit coordinate scale. Include them
@@ -1635,22 +1650,24 @@ class ToppraTrajectory:
             start_x, start_cap
         ) or end_x > end_cap + 1e-10 * max(end_x, end_cap):
             raise ValueError("boundary path velocity violates joint velocity limits")
+        ds = np.diff(self._grid)
         if self.waypoints.shape[0] == 2:
             x = self._solve_linear(a, b, inverse_cap, start_x, end_x)
         else:
             x = _velocity_profile(a, b, inverse_cap, start_x, end_x)
             if x is None:
                 projected = _projection_caps(a, b, inverse_cap)
-                # Individual bounds may exceed the finite speed range. The
-                # intersections check feasibility and the actual interval
-                # products are verified separately below.
-                with np.errstate(over="ignore"):
+                # Individual bounds may exceed the finite speed range, and
+                # a tolerance on a subnormal squared speed can round to zero.
+                # Check the actual interval products separately below.
+                with np.errstate(over="ignore", under="ignore"):
                     x = self._solve_intervals(
                         a, b, inverse_cap, projected, start_x, end_x
                     )
                 del projected
-        ds = np.diff(self._grid)
-        conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
+        # Products below the float range cannot restrict a unit strip.
+        with np.errstate(under="ignore"):
+            conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
         # Only the velocity cap is needed for any physical-unit repair.
         del a, b
         # A nearby stationary derivative can hide cancellation even when
@@ -1660,13 +1677,26 @@ class ToppraTrajectory:
             conditioned = np.union1d(conditioned, narrow)
         if conditioned.size:
             x = self._repair_roundoff_profile(inverse_cap, x, conditioned, derivatives)
-        u = np.diff(x) / (2.0 * ds)
-        speeds = np.sqrt(np.maximum(x, 0.0))
+        change = np.diff(x)
+        speeds = np.maximum(x, 0.0, out=x)
+        np.sqrt(speeds, out=speeds)
         # A subnormal squared speed can lose significant digits on the
         # round trip through x. Both boundaries are prescribed exactly.
         speeds[0], speeds[-1] = normalized_start, normalized_end
+        return self._timing(ds, speeds, change, start_velocity, end_velocity)
+
+    def _timing(
+        self,
+        ds: np.ndarray,
+        speeds: np.ndarray,
+        change: np.ndarray,
+        start_velocity: float,
+        end_velocity: float,
+    ) -> ToppraResult:
+        """Integrate the squared-speed changes and restore physical units."""
         denominators = speeds[:-1] + speeds[1:]
-        if np.any(denominators <= 0.0):
+        slowest = denominators.min()
+        if slowest <= 0.0:
             raise ValueError(
                 "path contains an interval with zero reachable speed; "
                 "refine gridpoints or increase grid_size"
@@ -1677,12 +1707,34 @@ class ToppraTrajectory:
             dt = (2.0 * ds / denominators) / self._speed_scale
             times = np.concatenate(([0.0], np.cumsum(dt)))
 
-        if self._speed_scale != 1.0:
-            self._normalized_speeds = speeds
-            self._normalized_u = u
-            speeds = speeds * self._speed_scale
-            u = (u * self._speed_scale) * self._speed_scale
-        return ToppraResult(self._grid, speeds, u, times, float(times[-1]))
+        self._slow_steps = None
+        unit = self._speed_scale
+        if slowest < _MIN_SPEED_SUM:
+            # Squaring the requested speeds may have lost almost every
+            # bit of their difference. Recover the slope from the actual
+            # endpoint speeds in a local unit, leaving other steps intact.
+            slow = denominators < _MIN_SPEED_SUM
+            self._slow_steps = slow
+            if ds.size == 1:
+                delta = (end_velocity - start_velocity) / float(self._speed_scale)
+            else:
+                delta = np.diff(speeds)[slow]
+            delta = delta * _SLOW_SPEED_FACTOR
+            total = denominators[slow] * _SLOW_SPEED_FACTOR
+            change[slow] = delta * total
+            unit = np.where(slow, unit / _SLOW_SPEED_FACTOR, unit)
+
+        u = np.divide(change, 2.0 * ds, out=change)
+        # A subnormal physical acceleration may round to zero. Sampling
+        # retains the scaled value until after applying joint derivatives.
+        with np.errstate(under="ignore"):
+            if self._speed_scale != 1.0 or self._slow_steps is not None:
+                self._normalized_speeds = speeds
+                self._normalized_u = u
+                speeds = speeds * self._speed_scale
+                speeds[0], speeds[-1] = start_velocity, end_velocity
+                u = (u * unit) * unit
+            return ToppraResult(self._grid, speeds, u, times, float(times[-1]))
 
     def _solve_linear(
         self,
@@ -2167,7 +2219,7 @@ class ToppraTrajectory:
         node = result.times[1:].searchsorted(elapsed, side="right")
         elapsed -= result.times[node]
         start = self._grid[node]
-        if self._speed_scale != 1.0:
+        if self._speed_scale != 1.0 or self._slow_steps is not None:
             elapsed *= self._speed_scale
             speed = self._normalized_speeds[node]
             accelerations = self._normalized_u
@@ -2180,6 +2232,11 @@ class ToppraTrajectory:
         else:
             np.minimum(node, len(accelerations) - 1, out=node)
         accel = accelerations[node]
+        slow = None
+        if self._slow_steps is not None:
+            slow = self._slow_steps[node]
+            speed[slow] *= _SLOW_SPEED_FACTOR
+            elapsed[slow] /= _SLOW_SPEED_FACTOR
         s = start + speed * elapsed + 0.5 * accel * np.square(elapsed)
         speed += accel * elapsed
         if single:
@@ -2189,7 +2246,7 @@ class ToppraTrajectory:
             s.clip(start, self._grid[node + 1], out=s)
             np.maximum(0.0, speed, out=speed)
             s, speed, accel = s[:, None], speed[:, None], accel[:, None]
-        return s, speed, accel, terminal
+        return s, speed, accel, terminal, slow
 
     def _sample_block(
         self, query: np.ndarray, out=(None, None, None)
@@ -2197,8 +2254,13 @@ class ToppraTrajectory:
         q, velocity, acceleration = (None, None, None) if self._sparse_spline else out
         # Keep array operations when writing into the last row of an
         # output buffer or preserving NumPy underflow diagnostics.
-        single = query.size == 1 and q is None and np.geterr()["under"] == "ignore"
-        s, speed, accel, terminal = self._sample_path(query, single=single)
+        single = (
+            query.size == 1
+            and q is None
+            and self._slow_steps is None
+            and np.geterr()["under"] == "ignore"
+        )
+        s, speed, accel, terminal, slow = self._sample_path(query, single=single)
 
         coordinate_scale = self._path_model._coefficient_scale
         if coordinate_scale is None and self._normalized_acceleration_constraints:
@@ -2238,24 +2300,21 @@ class ToppraTrajectory:
             first *= accel
             acceleration += first
             del first
-        if coordinate_scale is not None:
-            velocity_factor, acceleration_factor = self._sample_unit_factors
-            if velocity_factor is None:
-                velocity[:] = _scale_units(
-                    velocity, coordinate_scale, self._speed_scale, 1
-                )
-            else:
-                velocity *= velocity_factor
-            if acceleration_factor is None:
-                acceleration[:] = _scale_units(
-                    acceleration, coordinate_scale, self._speed_scale, 2
-                )
-            else:
-                acceleration *= acceleration_factor
-        elif not self._normalized_acceleration_constraints and self._speed_scale != 1.0:
-            velocity *= self._speed_scale
-            acceleration *= self._speed_scale
-            acceleration *= self._speed_scale
+        if slow is not None:
+            # A tiny path acceleration can yield a representable joint
+            # acceleration. Apply the local unit last, allowing subnormal
+            # physical outputs like the stored path accelerations.
+            with np.errstate(under="ignore"):
+                self._apply_sample_units(velocity, acceleration)
+                velocity[slow] /= _SLOW_SPEED_FACTOR
+                acceleration[slow] /= _SLOW_SPEED_FACTOR**2
+        elif coordinate_scale is not None or self._speed_scale != 1.0:
+            self._apply_sample_units(velocity, acceleration)
+        if self._boundary_velocity is not None:
+            if self._result.path_speeds[0]:
+                velocity[query <= 0.0] = self._boundary_velocity[0]
+            if self._result.path_speeds[-1]:
+                velocity[query >= self.duration] = self._boundary_velocity[-1]
         if self._sparse_spline:
             positions, velocities, accelerations = out
             # Preserve the zeros produced by the spline and velocity
@@ -2278,6 +2337,28 @@ class ToppraTrajectory:
         else:
             q[terminal] = self.waypoints[-1]
         return q, velocity, acceleration
+
+    def _apply_sample_units(self, velocity, acceleration):
+        """Restore physical derivatives in place after applying the time law."""
+        coordinate_scale = self._path_model._coefficient_scale
+        if coordinate_scale is not None:
+            velocity_factor, acceleration_factor = self._sample_unit_factors
+            if velocity_factor is None:
+                velocity[:] = _scale_units(
+                    velocity, coordinate_scale, self._speed_scale, 1
+                )
+            else:
+                velocity *= velocity_factor
+            if acceleration_factor is None:
+                acceleration[:] = _scale_units(
+                    acceleration, coordinate_scale, self._speed_scale, 2
+                )
+            else:
+                acceleration *= acceleration_factor
+        elif not self._normalized_acceleration_constraints:
+            velocity *= self._speed_scale
+            acceleration *= self._speed_scale
+            acceleration *= self._speed_scale
 
     def sample_uniform(
         self, count: int = 200

@@ -151,3 +151,60 @@ def test_terminal_position_preserves_a_small_final_waypoint(points):
     np.testing.assert_array_equal(positions[-1], points[-1])
     clamped, *_ = trajectory.sample([2.0 * trajectory.duration])
     np.testing.assert_array_equal(clamped[-1], points[-1])
+
+
+@pytest.mark.parametrize("unit", [2e-162, 1e-160])
+@pytest.mark.parametrize("start,end", [(1, 1), (0, 1), (1, 0), (1, 2)])
+def test_subnormal_squared_speeds_preserve_motion_within_one_interval(unit, start, end):
+    # Squaring the elapsed time would overflow. At the smaller speed the
+    # path acceleration can round to zero while the second joint still
+    # has a representable acceleration.
+    slope = np.array([1.0, 1e200])
+    fractions = np.array([0.0, 0.125, 0.5, 0.75, 1.0])
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            [[0.0, 0.0], slope],
+            slope,
+            slope,
+            grid_size=2,
+            start_path_velocity=start * unit,
+            end_path_velocity=end * unit,
+        )
+        q, dq, ddq = trajectory.sample(fractions * trajectory.duration)
+        midpoint = trajectory.sample([0.5 * trajectory.duration])
+    for batch, single in zip((q, dq, ddq), midpoint):
+        np.testing.assert_array_equal(batch[2], single[0])
+    position = fractions * (2 * start + (end - start) * fractions) / (start + end)
+    speed = unit * (start + (end - start) * fractions)
+    acceleration = (end**2 - start**2) * (0.5 * slope[1] * unit) * unit
+    np.testing.assert_allclose(q, position[:, None] * slope, rtol=2e-15, atol=0.0)
+    np.testing.assert_allclose(dq, speed[:, None] * slope, rtol=2e-15, atol=0.0)
+    np.testing.assert_allclose(ddq[:, 1], acceleration, rtol=2e-15, atol=0.0)
+    np.testing.assert_array_equal(ddq[:, 0], trajectory.result.path_accelerations[0])
+
+
+def test_slow_final_interval_preserves_earlier_samples_on_a_curved_path():
+    # The last segment starts from rest at s = 8/9. In local coordinates
+    # its cubic is -6 + 5*d + 54*d**2 - 162*d**3.
+    points = np.array([[0.0], [1.0], [-6.0], [-5.0]]) * 1e200
+    limits = ([2e201], [1e200])
+    reference = ToppraTrajectory(points, *limits, grid_size=4, end_path_velocity=0.001)
+    times = reference.result.times
+    prefix = 0.5 * (times[:-2] + times[1:-1])
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            points, *limits, grid_size=4, end_path_velocity=1e-160
+        )
+        assert trajectory.result.path_speeds[-2] == 0.0
+        midpoint = 0.5 * sum(trajectory.result.times[-2:])
+        samples = trajectory.sample(np.r_[prefix, midpoint])
+    for actual, expected in zip(samples, reference.sample(prefix)):
+        np.testing.assert_array_equal(actual[:-1], expected)
+    d = 0.25 / 9.0
+    position = -6.0 + d * (5.0 + d * (54.0 - 162.0 * d))
+    slope = 5.0 + d * (108.0 - 486.0 * d)
+    curvature = 108.0 - 972.0 * d
+    q, dq, ddq = (value[-1, 0] for value in samples)
+    assert q / 1e200 == pytest.approx(position, rel=2e-14)
+    assert dq / 1e40 == pytest.approx(0.5 * slope, rel=2e-14)
+    assert ddq / 1e-120 == pytest.approx(0.25 * curvature + 4.5 * slope, rel=2e-14)
