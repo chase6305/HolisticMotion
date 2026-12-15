@@ -339,11 +339,14 @@ If all acceleration strips have slack for every pair of speeds allowed by
 the velocity limits, NumPy can intersect adjacent velocity caps directly.
 It still checks the resulting profile on every interval.
 
-For multi-waypoint paths, NumPy evaluates transitions at neighboring speed
-caps in batches. The sequential solver reuses a transition only when the
-actual input equals that cap exactly. Otherwise it recomputes the transition
-at the actual speed. It also checks all interval half-planes after the forward
-pass. Joints with identical coordinates at every waypoint still have their
+In the interval solve, NumPy batches transitions at neighboring speed caps.
+The forward pass starts with the prescribed speed. For later steps it
+predicts the smaller of the backward cap and the preceding interval's
+velocity limit. Both passes reuse a transition only when its input matches
+exactly. The solver recalculates changed inputs and possible stops, then
+checks all interval half-planes across the whole path.
+
+Joints with identical coordinates at every waypoint still have their
 limits validated and appear in every sample. They contribute no timing
 constraints. When most joints are stationary, NumPy can fit the spline
 to just the moving joints and restore the original column order at sampling

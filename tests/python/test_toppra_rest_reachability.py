@@ -212,7 +212,31 @@ def test_nonfinite_interval_products_fail_validation(velocity):
 
 
 @pytest.mark.parametrize("end_x", [0.0, 0.125])
-@pytest.mark.parametrize("pattern", ["mixed", "uncapped", "tight"])
+def test_exact_stop_invalidates_the_next_predicted_transition(end_x):
+    # The first constraint x+y <= 1 forces y=0. The next interval
+    # must accelerate from rest even though its predicted input was 1.
+    a = np.array([[1.0], [-1.0], [-1.0], [-1.0], [-1.0]])
+    b = np.ones_like(a)
+    inverse_cap = np.array([1.0, 0.5, 0.25, 0.25, 0.5])
+    projected = _projection_caps(a, b, inverse_cap)
+    args = a, b, inverse_cap, projected, 1.0, end_x
+    actual = ToppraTrajectory._solve_intervals(*args)
+    assert actual[1] == 0.0
+    np.testing.assert_array_equal(actual, solve_intervals(*args))
+
+
+def test_an_infinite_cap_match_does_not_make_the_node_feasible():
+    a = -np.ones((6, 1))
+    a[[1, 3]] = 0.0
+    b = np.ones_like(a)
+    inverse_cap = np.zeros(len(a))
+    projected = _projection_caps(a, b, inverse_cap)
+    with pytest.raises(ValueError, match="infeasible near gridpoint 3"):
+        ToppraTrajectory._solve_intervals(a, b, inverse_cap, projected, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("end_x", [0.0, 0.125])
+@pytest.mark.parametrize("pattern", ["mixed", "uncapped", "tight", "alternating"])
 def test_batched_transitions_match_sequential_bounds_across_chunks(pattern, end_x):
     # Span several batches. Each strip limits the squared speed change.
     count, width = 529, 33
@@ -222,6 +246,11 @@ def test_batched_transitions_match_sequential_bounds_across_chunks(pattern, end_
     if pattern == "uncapped":
         # Local caps are infinite, while successive reachable bounds are finite.
         inverse_cap.fill(0.0)
+    if pattern == "alternating":
+        # Incoming and outgoing velocity limits exchange roles. The
+        # accelerating stretches fall below the predicted caps.
+        inverse_cap[:] = np.resize([2.0, 0.25, 0.125, 0.5], count)
+        coefficients.fill(1.0)
     if pattern == "tight":
         # Nearly every step needs to be recomputed with its actual neighbor.
         coefficients *= 1024.0

@@ -283,16 +283,20 @@ def _velocity_profile(a, b, inverse_cap, start_x, end_x) -> np.ndarray | None:
     return x
 
 
-def _intersect_bounds(a, b, lower, upper, cap):
+def _intersect_bounds(a, b, lower, upper, cap, negative):
     """Intersect |a*x + b*y| <= 1 with the controllable y interval."""
 
     # The strips are oriented so that b >= 0. Their positive side
     # uses the least possible y, the negative side the greatest y.
     rhs = 1.0 - b * lower
+    if negative is None:
+        # All a are negative. Both ends use the entire row.
+        lo = max(0.0, float((rhs / a).max()))
+        hi = min(cap, float(((-1.0 - b * upper) / a).min()))
+        return lo, hi
     nonzero = a != 0.0
     if (~nonzero & (rhs < -1e-12)).any():
         return 1.0, 0.0
-    negative = a < 0.0
     lo = max(0.0, float((rhs[negative] / a[negative]).max(initial=-np.inf)))
     rhs[negative] = -1.0 - b[negative] * upper
     hi = min(cap, float((rhs[nonzero] / a[nonzero]).min(initial=np.inf)))
@@ -353,6 +357,8 @@ def _controllable_bounds(
     caps = np.divide(1.0, fixed, out=np.full_like(fixed, np.inf), where=fixed > 0.0)
     np.minimum(caps, projected, out=caps)
     prefix = len(a)
+    coupled = a < 0.0
+    all_coupled = coupled.all(axis=1)
     upper = np.empty(prefix + 1)
     upper[-1] = end_x
     lower = None
@@ -363,8 +369,9 @@ def _controllable_bounds(
             index = prefix - 1
             if 1.0 - inverse_cap[index] * lower[prefix] < -1e-12:
                 raise ValueError(f"path is infeasible near gridpoint {index}")
+            negative = None if all_coupled[index] else coupled[index]
             lo, hi = _intersect_bounds(
-                a[index], b[index], lower[prefix], upper[prefix], caps[index]
+                a[index], b[index], lower[prefix], upper[prefix], caps[index], negative
             )
             if not (isfinite(lo) and isfinite(hi)) or lo > hi + 1e-12 * max(
                 abs(lo), abs(hi)
@@ -379,28 +386,40 @@ def _controllable_bounds(
     # every earlier node as well. For a >= 0, y = 0 is least restrictive.
     # Negative a couples x to the successor's upper bound.
     a, b, caps = a[:prefix], b[:prefix], caps[:prefix]
-    coupled = a < 0.0
+    coupled = coupled[:prefix]
+    all_coupled = all_coupled[:prefix]
     if not coupled.any():
         if not np.isfinite(caps).all():
             index = int(np.flatnonzero(~np.isfinite(caps))[-1])
             raise ValueError(f"path is infeasible near gridpoint {index}")
         upper[:prefix] = caps
         return lower, upper
-    all_coupled = coupled.all(axis=1)
     if all_coupled.all():
         coupled = None
     upper[:prefix] = caps
     bounds = _limits_at_caps(a, b, coupled, upper[1 : prefix + 1], forward=False)
     np.minimum(caps, bounds, out=upper[:prefix])
+    # Start with the known boundary. A row that takes its successor
+    # at the predicted cap and also hits its own finite cap needs no
+    # further work. After a miss, propagate the corrected value until
+    # a row hits its cap again.
+    matched = (upper[:prefix] == caps) & np.isfinite(caps) & (caps >= 0.0)
+    at_cap = True
     for index in range(prefix - 1, -1, -1):
-        if index + 1 < prefix and upper[index + 1] != caps[index + 1]:
+        if at_cap and matched[index]:
+            continue
+        if at_cap:
+            value = upper[index]
+        else:
             mask = None if all_coupled[index] else coupled[index]
             before = _transition_limits(
                 -1.0 - b[index] * upper[index + 1], a[index], mask
             )
-            upper[index] = min(caps[index], before)
-        if not isfinite(upper[index]) or upper[index] < 0.0:
+            value = min(caps[index], before)
+            upper[index] = value
+        if not isfinite(value) or value < 0.0:
             raise ValueError(f"path is infeasible near gridpoint {index}")
+        at_cap = value == caps[index]
     return lower, upper
 
 
@@ -1819,37 +1838,42 @@ class ToppraTrajectory:
             max_stop_a = a.max(axis=1, initial=0.0)
         else:
             max_stop_a = a.max(axis=1, where=positive, initial=0.0)
-        from_upper = _limits_at_caps(a, b, positive, upper[:-1], forward=True)
+
+        # At a node the incoming velocity limit may be tighter than its
+        # backward cap. Use the smaller one to predict the next step and
+        # the prescribed initial speed for the first step.
         x = np.empty_like(upper)
         x[0] = start_x
-        at_upper = start_x == upper[0]
+        x[1:] = reachable_caps
+        floor = 0.0 if lower is None else lower[1:]
+        reachable = _limits_at_caps(a, b, positive, x[:-1], forward=True)
         stop_threshold = 1.0 - _TRANSITION_ROUNDOFF
+        with np.errstate(over="ignore", under="ignore"):
+            stops = (floor == 0.0) & (max_stop_a * x[:-1] >= stop_threshold)
+        np.minimum(reachable, reachable_caps, out=reachable)
+        # Preserve each raw maximum for the feasibility check, even if
+        # clamping to the successor floor changes the chosen speed.
+        np.maximum(reachable, floor, out=x[1:])
+
+        # Only reuse a batch result on an exact input match. Recompute
+        # possible stops with the original, unrounded successor cap.
+        matched = x[1:] == reachable_caps
+        at_cap = True
         for index in range(len(a)):
-            hi = upper[index + 1]
+            if at_cap and not stops[index]:
+                at_cap = matched[index]
+                continue
             lo = 0.0 if lower is None else lower[index + 1]
             stop = lo == 0.0 and max_stop_a[index] * x[index] >= stop_threshold
-            if at_upper and not stop:
-                reachable = min(reachable_caps[index], from_upper[index])
-            else:
-                mask = None if all_positive[index] else positive[index]
-                reachable = min(
-                    reachable_caps[index],
-                    _forward_limits(
-                        a[index],
-                        b[index],
-                        x[index],
-                        hi if stop else None,
-                        mask,
-                    ),
-                )
-            x[index + 1] = max(lo, reachable)
-            at_upper = x[index + 1] == hi
-            if lower is not None:
-                # The backward cap is consumed. Keep the unclamped maximum
-                # for the remaining feasibility checks in the same buffer.
-                upper[index + 1] = reachable
+            mask = None if all_positive[index] else positive[index]
+            value = _forward_limits(
+                a[index], b[index], x[index], upper[index + 1] if stop else None, mask
+            )
+            reachable[index] = min(reachable_caps[index], value)
+            x[index + 1] = max(lo, reachable[index])
+            at_cap = x[index + 1] == reachable_caps[index]
         if lower is not None:
-            _check_forward_bounds(a, b, inverse_cap, x[:-1], lower[1:], upper[1:])
+            _check_forward_bounds(a, b, inverse_cap, x[:-1], lower[1:], reachable)
         return x
 
     def sample(
