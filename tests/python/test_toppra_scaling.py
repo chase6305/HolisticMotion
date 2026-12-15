@@ -276,7 +276,7 @@ def test_unrepresentable_or_duplicate_chords_raise_validation_error(points, mess
         ToppraTrajectory(points, np.ones(dof), np.ones(dof))
 
 
-@pytest.mark.parametrize("velocity_limit", [1e155, 1e200, 1e300])
+@pytest.mark.parametrize("velocity_limit", [1e155, 1e200, 1e300, 1.6e308])
 @pytest.mark.parametrize("end_velocity", [0.0, 0.2])
 def test_loose_finite_velocity_caps_do_not_warn(velocity_limit, end_velocity):
     expected = ToppraTrajectory(
@@ -299,6 +299,38 @@ def test_loose_finite_velocity_caps_do_not_warn(velocity_limit, end_velocity):
         times = np.linspace(0.0, expected.duration, 129)
         for before, after in zip(expected.sample(times), actual.sample(times)):
             np.testing.assert_allclose(after, before, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_rounded_reciprocal_of_largest_float_is_nonbinding(count):
+    # With a unit speed scale, the inverse squared velocity cap is
+    # 2**-1024. Its reciprocal rounds to infinity.
+    waypoints = np.linspace(0.0, 1.0, count)[:, None]
+    with np.errstate(over="raise"):
+        profile = ToppraTrajectory(waypoints, [2.0**512], [1.0], grid_size=3).result
+    np.testing.assert_array_equal(profile.path_speeds, [0.0, 1.0, 0.0])
+
+
+@pytest.mark.parametrize("grid_size,start", [(2, 5e-309), (3, 0.0)])
+def test_unrepresentable_interval_or_total_duration_raises_validation(grid_size, start):
+    with (
+        np.errstate(over="raise"),
+        pytest.raises(ValueError, match="times must be.*finite"),
+    ):
+        ToppraTrajectory(
+            [[0.0], [1e308]],
+            [1.0],
+            [1.0],
+            start_path_velocity=start,
+            grid_size=grid_size,
+        )
+
+
+def test_unrepresentable_stationary_parameter_lies_outside_interval():
+    controls = np.array([[[1.0], [0.5], [1e-310]]])
+    with np.errstate(over="raise"):
+        caps = ToppraTrajectory._inverse_velocity_caps(controls)
+    np.testing.assert_array_equal(caps, [1.0])
 
 
 @pytest.mark.parametrize("spatial_scale", [1e100, 1e155, 1e200, 1e300])

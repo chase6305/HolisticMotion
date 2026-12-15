@@ -18,6 +18,8 @@ import numpy as np
 from .._validation import finite_scalar, real_array
 
 _MAX_PATH_SPEED = np.sqrt(np.finfo(float).max)
+# The rounded reciprocal of the largest float is 2**-1024. Even equality
+# gives an infinite cap when inverted.
 _MIN_INVERSE_CAP = 1.0 / float(np.finfo(float).max)
 _LARGE_GEOMETRY = np.sqrt(np.finfo(float).max) / 16.0
 _PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
@@ -395,7 +397,14 @@ def _check_forward_bounds(a, b, inverse_cap, x, lower, reachable):
         rhs[fixed] = -np.inf
         lo = np.maximum(lower[rows], rhs.max(axis=1))
         hi = reachable[rows]
-        failed |= lo > hi + 1e-12 * np.maximum(np.abs(lo), np.abs(hi))
+        # A positive infinite lower bound or negative infinite upper
+        # bound precludes every finite successor. Do not compare infinities
+        # using a relative tolerance.
+        tolerance = 1e-12 * np.maximum(np.abs(lo), np.abs(hi))
+        nonfinite = ~np.isfinite(tolerance)
+        failed |= nonfinite
+        tolerance[nonfinite] = 0.0
+        failed |= lo > hi + tolerance
         if failed.any():
             index = rows.start + int(np.argmax(failed))
             raise RuntimeError(f"TOPPRA forward pass failed at gridpoint {index}")
@@ -410,15 +419,23 @@ def _check_finite_constraints(a, b, inverse_cap):
         raise ValueError("path speed constraints must be finite")
 
 
+def _projection_limits(bound, divisor, valid):
+    # An upper bound beyond the finite squared-speed range is nonbinding.
+    # Restrict this policy to division. A product or determinant overflow
+    # would instead corrupt the denominator.
+    with np.errstate(over="ignore"):
+        np.divide(bound, divisor, out=bound, where=valid)
+    bound[~valid] = np.inf
+    return bound
+
+
 def _velocity_projection_caps(a, b, inverse_cap):
     # For b > 0, combine -a*x - b*y <= 1 with inverse_cap*y <= 1.
     # Only a strictly positive divisor imposes an upper bound on x.
     divisor = a * (-inverse_cap)
     valid = (divisor > 0.0) & (b > 0.0)
     bound = b + inverse_cap
-    np.divide(bound, divisor, out=bound, where=valid)
-    bound[~valid] = np.inf
-    return bound.min(axis=1, initial=np.inf)
+    return _projection_limits(bound, divisor, valid).min(axis=1, initial=np.inf)
 
 
 def _within_block_caps(aa, bb, left, right):
@@ -437,9 +454,7 @@ def _within_block_caps(aa, bb, left, right):
     np.abs(bj, out=bj)
     bi += bj
     del bj
-    np.divide(bi, ai, out=bi, where=valid)
-    bi[~valid] = np.inf
-    return bi.min(axis=1, initial=np.inf)
+    return _projection_limits(bi, ai, valid).min(axis=1, initial=np.inf)
 
 
 def _cross_block_caps(ai, bi, aj, bj):
@@ -455,9 +470,7 @@ def _cross_block_caps(ai, bi, aj, bj):
     np.abs(determinant, out=determinant)
     valid = (bi[:, :, None] != 0.0) & (bj[:, None, :] != 0.0) & (determinant > 0.0)
     bound = np.abs(bi[:, :, None]) + np.abs(bj[:, None, :])
-    np.divide(bound, determinant, out=bound, where=valid)
-    bound[~valid] = np.inf
-    return bound.min(axis=(1, 2))
+    return _projection_limits(bound, determinant, valid).min(axis=(1, 2))
 
 
 def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -912,31 +925,31 @@ class ToppraTrajectory:
         magnitude = np.abs(q_s[[0, -1]])
         moving = magnitude > 1e-12
         ratios = np.full_like(magnitude, np.inf)
-        if self._normalized_acceleration_constraints:
-            np.divide(
-                self.max_velocity[self._moving_axes],
-                magnitude,
-                out=ratios,
-                where=moving,
-            )
-            ratios /= self._speed_scale
-        else:
-            np.divide(solver_velocity, magnitude, out=ratios, where=moving)
-            overflowed = moving & np.isinf(solver_velocity)
-            if np.any(overflowed):
-                physical_limits = np.broadcast_to(
-                    self.max_velocity[self._moving_axes], magnitude.shape
-                )
-                ratios[overflowed] = _scale_units(
-                    physical_limits[overflowed],
-                    1.0,
-                    self._speed_scale,
-                    -1,
-                    divisors=(magnitude[overflowed],),
-                )
-        # A loose velocity bound may exceed representable squared speeds. Its
-        # infinite cap is valid because acceleration constraints still limit x.
+        # A loose velocity limit may exceed the representable range before
+        # or after squaring. It imposes no restriction on a finite speed.
         with np.errstate(over="ignore"):
+            if self._normalized_acceleration_constraints:
+                np.divide(
+                    self.max_velocity[self._moving_axes],
+                    magnitude,
+                    out=ratios,
+                    where=moving,
+                )
+                ratios /= self._speed_scale
+            else:
+                np.divide(solver_velocity, magnitude, out=ratios, where=moving)
+                overflowed = moving & np.isinf(solver_velocity)
+                if np.any(overflowed):
+                    physical_limits = np.broadcast_to(
+                        self.max_velocity[self._moving_axes], magnitude.shape
+                    )
+                    ratios[overflowed] = _scale_units(
+                        physical_limits[overflowed],
+                        1.0,
+                        self._speed_scale,
+                        -1,
+                        divisors=(magnitude[overflowed],),
+                    )
             return np.min(ratios, axis=1) ** 2
 
     def _bernstein_controls(self, q_s, q_ss, ds):
@@ -1243,7 +1256,10 @@ class ToppraTrajectory:
         endpoints = normalized_velocity[[0, -1], [0, -1]]
         inverse = np.max(endpoints**2, axis=1)
         boundary_caps = np.divide(
-            1.0, inverse, out=np.full_like(inverse, np.inf), where=inverse > 0.0
+            1.0,
+            inverse,
+            out=np.full_like(inverse, np.inf),
+            where=inverse > _MIN_INVERSE_CAP,
         )
         a, b, inverse_cap = self._assemble_constraints(
             acceleration_x, acceleration_y, normalized_velocity
@@ -1257,9 +1273,11 @@ class ToppraTrajectory:
         p0, p1, p2 = np.moveaxis(normalized_velocity, 1, 0)
         maximum = np.maximum(np.abs(p0), np.abs(p2)).max(axis=1)
         quadratic = p0 - 2.0 * p1 + p2
-        ratio = np.divide(
-            p0 - p1, quadratic, out=np.zeros_like(p0), where=quadratic != 0.0
-        )
+        # A nonrepresentable extremum parameter is outside this interval.
+        with np.errstate(over="ignore"):
+            ratio = np.divide(
+                p0 - p1, quadratic, out=np.zeros_like(p0), where=quadratic != 0.0
+            )
         del quadratic
         # Only stationary points strictly inside an interval can improve
         # its endpoint bound. Multiple joints may contribute to the same row.
@@ -1292,7 +1310,7 @@ class ToppraTrajectory:
             inverse_cap[rows] = self._inverse_velocity_caps(normalized_velocity[rows])
         # Such a bound cannot restrict any finite squared speed. Dropping it
         # also avoids overflowing redundant projection and reciprocal caps.
-        inverse_cap[inverse_cap < _MIN_INVERSE_CAP] = 0.0
+        inverse_cap[inverse_cap <= _MIN_INVERSE_CAP] = 0.0
         count = acceleration_x.shape[0]
         a = acceleration_x.reshape(count, -1)
         b = acceleration_y.reshape(count, -1)
@@ -1334,7 +1352,11 @@ class ToppraTrajectory:
             x = self._solve_linear(a, b, inverse_cap, start_x, end_x)
         else:
             projected = _projection_caps(a, b, inverse_cap)
-            x = self._solve_intervals(a, b, inverse_cap, projected, start_x, end_x)
+            # Individual bounds may exceed the finite speed range. The
+            # intersections check feasibility and the actual interval
+            # products are verified separately below.
+            with np.errstate(over="ignore"):
+                x = self._solve_intervals(a, b, inverse_cap, projected, start_x, end_x)
             del projected
         ds = np.diff(self._grid)
         conditioned = self._validate_speed_profile(a, b, inverse_cap, x)
@@ -1358,8 +1380,11 @@ class ToppraTrajectory:
                 "path contains an interval with zero reachable speed; "
                 "refine gridpoints or increase grid_size"
             )
-        dt = (2.0 * ds / denominators) / self._speed_scale
-        times = np.concatenate(([0.0], np.cumsum(dt)))
+        # The timing snapshot rejects nonfinite times, whether one
+        # interval or their cumulative duration exceeds the float range.
+        with np.errstate(over="ignore"):
+            dt = (2.0 * ds / denominators) / self._speed_scale
+            times = np.concatenate(([0.0], np.cumsum(dt)))
 
         if self._speed_scale != 1.0:
             self._normalized_speeds = speeds
@@ -1381,18 +1406,18 @@ class ToppraTrajectory:
         # difference of adjacent squared speeds; prefix/suffix budgets give
         # the same reachable envelope without quadratic LP elimination.
         _check_finite_constraints(a, b, inverse_cap)
-        coefficient = b[:, 0]
+        # An increment larger than the velocity cap is redundant. Limit
+        # it before division to avoid overflowing an unrestrictive ratio.
+        coefficient = np.maximum(b[:, 0], inverse_cap[0])
         change = np.divide(
             1.0,
             coefficient,
             out=np.full_like(coefficient, np.inf),
-            where=coefficient > 0,
+            where=coefficient > _MIN_INVERSE_CAP,
         )
         cap = 1.0 / inverse_cap[0] if inverse_cap[0] > 0.0 else np.inf
         if end_x > cap + 1e-10 * max(end_x, cap):
             raise ValueError("boundary path velocity violates joint velocity limits")
-        # An increment above the velocity cap cannot limit a feasible profile.
-        change = np.minimum(change, cap)
         prefix = np.concatenate(([0.0], np.cumsum(change)))
         suffix = np.concatenate((np.cumsum(change[::-1])[::-1], [0.0]))
         upper = np.minimum(cap, end_x + suffix)
@@ -1412,7 +1437,8 @@ class ToppraTrajectory:
     ) -> np.ndarray:
         """Check interval limits and return rows needing a physical-unit check."""
         speed = inverse_cap * np.maximum(x[:-1], x[1:])
-        if np.any(speed - 1.0 > 1e-10 * np.maximum(1.0, speed)):
+        peak = np.max(speed, initial=0.0)
+        if not isfinite(peak) or peak - 1.0 > 1e-10 * max(1.0, peak):
             raise RuntimeError("TOPPRA forward pass violates interval constraints")
         conditioned = []
         violated = None
@@ -1420,6 +1446,9 @@ class ToppraTrajectory:
             left = a[rows] * x[:-1][rows, None]
             right = b[rows] * x[1:][rows, None]
             tolerance = 1e-10 * np.maximum(1.0, np.maximum(np.abs(left), np.abs(right)))
+            largest = np.max(tolerance, initial=0.0)
+            if not isfinite(largest):
+                raise RuntimeError("TOPPRA forward pass violates interval constraints")
             residual = np.abs(left + right) - 1.0
             if np.any(residual > tolerance):
                 failures = residual > tolerance
@@ -1428,7 +1457,7 @@ class ToppraTrajectory:
                 violated.append(rows.start + np.flatnonzero(np.any(failures, axis=1)))
             # Below this product scale, rounding has ample headroom against
             # the physical acceleration check's 1e-8 tolerance.
-            if np.max(tolerance, initial=0.0) > 1e-5:
+            if largest > 1e-5:
                 conditioned.append(
                     rows.start + np.flatnonzero(np.any(tolerance > 1e-5, axis=1))
                 )

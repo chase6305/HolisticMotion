@@ -155,6 +155,34 @@ def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
             solve(a, b, inverse_cap, projected, start + 5e-13, end)
 
 
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+def test_infinite_required_lower_or_negative_upper_bound_is_infeasible(sign):
+    # A tiny b amplifies the accepted start tolerance into an infinite
+    # lower or negative infinite upper bound on the next squared speed.
+    a, b, inverse_cap = np.array([[sign]]), np.array([[1e-322]]), np.array([0.5])
+    projected = _projection_caps(a, b, inverse_cap)
+    with np.errstate(over="ignore", invalid="raise"):
+        solve = ToppraTrajectory._solve_intervals
+        np.testing.assert_array_equal(
+            solve(a, b, inverse_cap, projected, 1.0, 0.25), [1.0, 0.25]
+        )
+        with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
+            solve(a, b, inverse_cap, projected, 1.0 + 5e-13, 0.25)
+
+
+@pytest.mark.parametrize("velocity", [False, True])
+def test_nonfinite_interval_products_fail_validation(velocity):
+    a = np.array([[0.0 if velocity else -1e308]])
+    inverse_cap = np.array([1e308 if velocity else 0.0])
+    with (
+        np.errstate(over="ignore", invalid="raise"),
+        pytest.raises(RuntimeError, match="violates interval constraints"),
+    ):
+        ToppraTrajectory._validate_speed_profile(
+            a, -a, inverse_cap, np.array([2.0, 2.0])
+        )
+
+
 @pytest.mark.parametrize("end_x", [0.0, 0.125])
 @pytest.mark.parametrize("pattern", ["mixed", "uncapped", "tight"])
 def test_batched_transitions_match_sequential_bounds_across_chunks(pattern, end_x):

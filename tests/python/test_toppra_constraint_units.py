@@ -146,3 +146,38 @@ def test_bernstein_controls_may_exceed_range_while_the_curve_remains_finite(
         ):
             assert np.isfinite(actual).all()
             np.testing.assert_allclose(actual / scale, expected, rtol=2e-10, atol=2e-11)
+
+
+@pytest.mark.parametrize("coordinate", [1.0, 1e307])
+@pytest.mark.parametrize("second_limit", [1.8, 1e307])
+def test_nonbinding_acceleration_ratios_may_exceed_float_range(
+    coordinate, second_limit
+):
+    # The second joint may still constrain the motion. Preserve its bound
+    # even when another joint would allow any finite squared path speed.
+    points = np.array([[0.0, 0.0], [0.25, 0.2], [1.0, -0.2]])
+    velocity = [1.0, 0.7]
+    acceleration = np.array([1e307, second_limit])
+    reference = ToppraTrajectory(
+        points,
+        velocity,
+        np.minimum(acceleration, 1e6),
+        grid_size=29,
+        end_path_velocity=0.025,
+    )
+    with np.errstate(over="raise", invalid="raise"):
+        actual = ToppraTrajectory(
+            points * coordinate,
+            velocity,
+            acceleration / coordinate,
+            grid_size=29,
+            end_path_velocity=0.025 / coordinate,
+        )
+        assert actual.duration / coordinate == pytest.approx(
+            reference.duration, rel=2e-12
+        )
+        fractions = np.linspace(0.001, 0.999, 127)
+        q, dq, ddq = actual.sample(fractions * actual.duration)
+        expected = reference.sample(fractions * reference.duration)
+        for value, target in zip((q / coordinate, dq, ddq * coordinate), expected):
+            np.testing.assert_allclose(value, target, rtol=2e-10, atol=1e-11)

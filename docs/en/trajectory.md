@@ -60,6 +60,9 @@ positions and derivatives must be finite; otherwise construction raises `ValueEr
 If unscaled interval coefficients exceed float64 range, a binary speed unit is
 chosen from conservative logarithmic bounds before forming those coefficients.
 This also supports very large paths with ordinary physical limits on fine grids.
+NumPy treats an upper bound above the finite squared-speed range as
+nonbinding. Other joints still constrain the trajectory. All final speeds
+and times must be finite, including the cumulative duration.
 
 A zero terminal speed puts rest in every backward controllable interval.
 NumPy then needs only the upper bound, following the approach in EmbodiChain's
