@@ -198,6 +198,23 @@ def test_toppra_result_rejects_times_inconsistent_with_motion():
         ToppraResult([0.0, 1.0], [1.0, 1.0], [0.0], [0.0, 2.0], 2.0)
 
 
+def test_numpy_velocity_caps_compare_all_joint_extrema_in_an_interval():
+    # The first two quadratics peak in magnitude at u = 1/2. Their
+    # absolute extrema are 3 and 1. The third joint is linear. In the
+    # final interval the tightest bound comes from the vertex at u = 1/4.
+    controls = np.array(
+        [
+            [[0.0, 0.0, -2.0], [-6.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [[4.0, 0.0, -2.0], [4.0, 2.0, 0.0], [2.0, 0.0, 2.0]],
+            [[0.0, 0.0, -2.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [[-6.0, 0.0, -2.0], [-7.0, 2.0, 0.0], [-4.0, 0.0, 2.0]],
+        ]
+    )
+    with np.errstate(all="raise"):
+        inverse_cap = ToppraTrajectory._inverse_velocity_caps(controls)
+    np.testing.assert_array_equal(inverse_cap, [9.0, 16.0, 4.0, 6.25**2])
+
+
 @pytest.mark.parametrize("seed", [3, 12, 421])
 def test_toppra_bounds_polynomial_extrema_on_nonuniform_intervals(seed):
     points = np.random.default_rng(seed).normal(size=(6, 3))

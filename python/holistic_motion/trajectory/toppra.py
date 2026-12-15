@@ -229,6 +229,18 @@ def _default_grid(knots: np.ndarray, grid_size: int) -> np.ndarray:
     return grid
 
 
+def _interval_blocks(count: int, width: int):
+    """Limit scratch storage to about 16K values per control or one row."""
+    chunk = max(1, (1 << 14) // width)
+    for begin in range(0, count, chunk):
+        yield slice(begin, min(count, begin + chunk))
+
+
+def _axis_magnitudes(values: np.ndarray) -> np.ndarray:
+    """Maximum magnitude per joint without a grid-sized absolute-value copy."""
+    return np.maximum(values.max(axis=(0, 1)), -values.min(axis=(0, 1)))
+
+
 def _positive_vector(value: Sequence[float], dof: int, name: str) -> np.ndarray:
     result = real_array(value, name=name, copy=True).reshape(-1)
     if result.shape != (dof,) or not np.isfinite(result).all():
@@ -280,10 +292,8 @@ def _forward_limits(a, b, x, stop_cap, valid):
 def _limits_at_caps(a, b, valid, caps, *, forward):
     """Evaluate independent transitions assuming the neighboring cap is attained."""
     result = np.empty(len(caps))
-    chunk = max(1, (1 << 14) // a.shape[1])
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        for begin in range(0, len(caps), chunk):
-            rows = slice(begin, begin + chunk)
+        for rows in _interval_blocks(len(caps), a.shape[1]):
             values = caps[rows, None]
             mask = None if valid is None else valid[rows]
             if forward:
@@ -367,9 +377,7 @@ def _check_forward_bounds(a, b, inverse_cap, x, lower, reachable):
     # The opposite side of each strip can only raise the minimum y.
     # Once all maxima are known these checks are independent across rows.
     # Test the raw maximum before clamping y to the successor floor.
-    chunk = max(1, (1 << 14) // a.shape[1])
-    for begin in range(0, len(a), chunk):
-        rows = slice(begin, begin + chunk)
+    for rows in _interval_blocks(len(a), a.shape[1]):
         product = a[rows] * x[rows, None]
         rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(product))
         bb = b[rows]
@@ -388,7 +396,7 @@ def _check_forward_bounds(a, b, inverse_cap, x, lower, reachable):
         hi = reachable[rows]
         failed |= lo > hi + 1e-12 * np.maximum(np.abs(lo), np.abs(hi))
         if failed.any():
-            index = begin + int(np.argmax(failed))
+            index = rows.start + int(np.argmax(failed))
             raise RuntimeError(f"TOPPRA forward pass failed at gridpoint {index}")
 
 
@@ -944,15 +952,22 @@ class ToppraTrajectory:
         # and q_ss is linear. A straight path has one constant derivative and
         # zero curvature, so all three acceleration strips coincide.
         if self.waypoints.shape[0] == 2:
-            derivative = q_s[:1, None, :]
-            zero = np.zeros_like(derivative)
-            return derivative, zero, zero
-        first, last = q_s[:-1], q_s[1:]
-        second_first, second_last = q_ss[:-1], q_ss[1:]
-        zero = np.zeros_like(first)
-        derivative = np.stack((first, first + 0.5 * ds * second_first, last), axis=1)
-        second_x = np.stack((second_first, 0.5 * second_last, zero), axis=1)
-        second_y = np.stack((zero, 0.5 * second_first, second_last), axis=1)
+            derivative = q_s[:1, None, :].copy()
+            return derivative, np.zeros_like(derivative), np.zeros_like(derivative)
+        # The three control buffers are owned by the solver and can be
+        # normalized and reshaped in place after the speed unit is known.
+        derivative = np.empty((len(ds), 3, q_s.shape[1]))
+        second_x = np.empty_like(derivative)
+        second_y = np.empty_like(derivative)
+        derivative[:, 0] = q_s[:-1]
+        derivative[:, 1] = q_s[:-1] + (0.5 * ds) * q_ss[:-1]
+        derivative[:, 2] = q_s[1:]
+        second_x[:, 0] = q_ss[:-1]
+        second_x[:, 1] = 0.5 * q_ss[1:]
+        second_x[:, 2] = 0.0
+        second_y[:, 0] = 0.0
+        second_y[:, 1] = 0.5 * q_ss[:-1]
+        second_y[:, 2] = q_ss[1:]
         return derivative, second_x, second_y
 
     def _linear_strip(self, derivative, twice_ds, limits, *, coordinate_scale=None):
@@ -983,9 +998,7 @@ class ToppraTrajectory:
             physical = self.max_acceleration[self._moving_axes][overflowed]
             limits = np.where(overflowed, 1.0, limits)
         result = np.empty_like(twice_ds)
-        chunk = max(1, (1 << 14) // slopes.size)
-        for start in range(0, len(twice_ds), chunk):
-            rows = slice(start, start + chunk)
+        for rows in _interval_blocks(len(twice_ds), slopes.size):
             if coordinate_scale is not None:
                 coefficients = _scale_units(
                     slopes,
@@ -1024,47 +1037,60 @@ class ToppraTrajectory:
         with np.errstate(over="ignore", invalid="ignore"):
             # A conservative control value can overflow even when the
             # physical derivative stays finite. Keep the range-safe fallback.
-            derivative, second_x, second_y = self._bernstein_controls(q_s, q_ss, ds)
+            derivative, acceleration_x, acceleration_y = self._bernstein_controls(
+                q_s, q_ss, ds
+            )
             # On a line the smallest interval gives the largest coefficient
             # on every axis. It suffices for detecting overflow and choosing
             # the speed unit. Form the actual strips after normalization.
             twice_ds = 2.0 * ds[:, None]
-            common = derivative / (twice_ds.min() if linear else twice_ds)
-            acceleration_x = second_x - common
-            acceleration_y = second_y + common
+            widths = np.min(twice_ds, keepdims=True) if linear else twice_ds
+            for rows in _interval_blocks(len(derivative), q_s.shape[1]):
+                common = derivative[rows] / widths[rows]
+                acceleration_x[rows] -= common
+                acceleration_y[rows] += common
+                del common
         self._normalized_acceleration_constraints = not (
             np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
         )
         if self._normalized_acceleration_constraints:
             # Dividing by a short interval can overflow before a large joint
             # acceleration limit restores range. Form those ratios first.
-            del acceleration_x, acceleration_y, common
+            del derivative, acceleration_x, acceleration_y
             with np.errstate(over="ignore", invalid="ignore"):
+                derivative, acceleration_x, acceleration_y = self._bernstein_controls(
+                    q_s, q_ss, ds
+                )
                 common = derivative / max_acceleration
                 if linear:
                     # Division by the positive width preserves order.
-                    acceleration_x = np.max(np.abs(common)) / twice_ds
-                    acceleration_y = -acceleration_x
+                    acceleration_y = np.max(np.abs(common)) / twice_ds
+                    acceleration_x = -acceleration_y
                 else:
-                    common = common / twice_ds
-                    acceleration_x = second_x / max_acceleration - common
-                    acceleration_y = second_y / max_acceleration + common
+                    common /= twice_ds
+                    acceleration_x /= max_acceleration
+                    acceleration_x -= common
+                    acceleration_y /= max_acceleration
+                    acceleration_y += common
+                del common
             if not (
                 np.isfinite(acceleration_x).all() and np.isfinite(acceleration_y).all()
             ):
-                del derivative, second_x, second_y
-                del common, acceleration_x, acceleration_y
+                del derivative, acceleration_x, acceleration_y
                 return self._range_safe_interval_coefficients(ds)
-        del second_x, second_y, common
         # Keep the original choice of units, including stationary limits.
         unit_scale = max(
             float(np.max(self.max_velocity)),
             float(np.sqrt(np.max(self.max_acceleration))),
         )
         with np.errstate(over="ignore", under="ignore"):
-            velocity_scale = np.max(np.abs(derivative) / max_velocity)
+            # Positive, joint-specific limits preserve the maximum over the
+            # grid. Reduce each joint before the divisions and square roots.
+            velocity_scale = np.max(_axis_magnitudes(derivative) / max_velocity)
             acceleration_scale = np.sqrt(
-                np.maximum(np.abs(acceleration_x), np.abs(acceleration_y))
+                np.maximum(
+                    _axis_magnitudes(acceleration_x), _axis_magnitudes(acceleration_y)
+                )
             )
             if not self._normalized_acceleration_constraints:
                 acceleration_scale = acceleration_scale / np.sqrt(max_acceleration)
@@ -1097,10 +1123,10 @@ class ToppraTrajectory:
                 solver_acceleration > 0.0, solver_acceleration, 1.0
             )
         if linear and not self._normalized_acceleration_constraints:
-            acceleration_x = self._linear_strip(
+            acceleration_y = self._linear_strip(
                 derivative, twice_ds, solver_acceleration
             )
-            acceleration_y = -acceleration_x
+            acceleration_x = -acceleration_y
         elif self._normalized_acceleration_constraints:
             for block in (acceleration_x, acceleration_y):
                 block *= self._speed_scale
@@ -1128,23 +1154,21 @@ class ToppraTrajectory:
         # their linear interpolation. Independent caps avoid artificial stops
         # caused by maximizing x against a coupled velocity constraint on y.
         if self._normalized_acceleration_constraints:
-            normalized_velocity = (derivative / max_velocity) * self._speed_scale
+            derivative /= max_velocity
+            derivative *= self._speed_scale
         else:
             overflowed = np.isinf(solver_velocity)
-            normalized_velocity = derivative / np.where(
-                overflowed, 1.0, solver_velocity
-            )
+            derivative /= np.where(overflowed, 1.0, solver_velocity)
             if np.any(overflowed):
-                normalized_velocity[..., overflowed] = _scale_units(
-                    normalized_velocity[..., overflowed],
+                derivative[..., overflowed] = _scale_units(
+                    derivative[..., overflowed],
                     1.0,
                     self._speed_scale,
                     1,
                     divisors=(max_velocity[overflowed],),
                 )
-        del derivative
         a, b, inverse_cap = self._assemble_constraints(
-            acceleration_x, acceleration_y, normalized_velocity
+            acceleration_x, acceleration_y, derivative
         )
         return a, b, inverse_cap, self._boundary_velocity_caps(q_s, solver_velocity)
 
@@ -1188,10 +1212,10 @@ class ToppraTrajectory:
         self._speed_scale = float(np.ldexp(1.0, exponent))
         self._normalized_acceleration_constraints = True
         if linear:
-            acceleration_x = self._linear_strip(
+            acceleration_y = self._linear_strip(
                 derivative, twice_ds, max_acceleration, coordinate_scale=coordinate
             )
-            acceleration_y = -acceleration_x
+            acceleration_x = -acceleration_y
         else:
             common = _scale_units(
                 derivative,
@@ -1238,19 +1262,25 @@ class ToppraTrajectory:
         if normalized_velocity.shape[1] == 1:
             return np.max(normalized_velocity[:, 0] ** 2, axis=1)
         p0, p1, p2 = np.moveaxis(normalized_velocity, 1, 0)
+        maximum = np.maximum(np.abs(p0), np.abs(p2)).max(axis=1)
         quadratic = p0 - 2.0 * p1 + p2
-        ratio = np.clip(
-            np.divide(
-                p0 - p1, quadratic, out=np.zeros_like(p0), where=quadratic != 0.0
-            ),
-            0.0,
-            1.0,
+        ratio = np.divide(
+            p0 - p1, quadratic, out=np.zeros_like(p0), where=quadratic != 0.0
         )
-        extremum = (
-            (1.0 - ratio) ** 2 * p0 + 2.0 * ratio * (1.0 - ratio) * p1 + ratio**2 * p2
-        )
-        maximum = np.maximum(np.maximum(np.abs(p0), np.abs(p2)), np.abs(extremum))
-        return np.max(maximum**2, axis=1)
+        del quadratic
+        # Only stationary points strictly inside an interval can improve
+        # its endpoint bound. Multiple joints may contribute to the same row.
+        rows, joints = np.nonzero((ratio > 0.0) & (ratio < 1.0))
+        if rows.size:
+            u = ratio[rows, joints]
+            v = 1.0 - u
+            extremum = (
+                v**2 * p0[rows, joints]
+                + 2.0 * v * u * p1[rows, joints]
+                + u**2 * p2[rows, joints]
+            )
+            np.maximum.at(maximum, rows, np.abs(extremum))
+        return maximum**2
 
     def _assemble_constraints(
         self,
@@ -1264,14 +1294,23 @@ class ToppraTrajectory:
         Orient each strip toward positive b, or positive a when b is zero,
         so each solver pass knows which side limits its next step.
         """
-        inverse_cap = self._inverse_velocity_caps(normalized_velocity)
+        inverse_cap = np.empty(len(normalized_velocity))
+        for rows in _interval_blocks(len(inverse_cap), normalized_velocity.shape[2]):
+            inverse_cap[rows] = self._inverse_velocity_caps(normalized_velocity[rows])
         # Such a bound cannot restrict any finite squared speed. Dropping it
         # also avoids overflowing redundant projection and reciprocal caps.
         inverse_cap[inverse_cap < _MIN_INVERSE_CAP] = 0.0
         count = acceleration_x.shape[0]
         a = acceleration_x.reshape(count, -1)
         b = acceleration_y.reshape(count, -1)
-        np.negative(a, where=b < 0.0, out=a)
+        if self.waypoints.shape[0] == 2:
+            # The tightest difference strip is already oriented.
+            return a, b, inverse_cap
+        # The velocity controls are no longer needed. Reuse their storage
+        # for the sign change instead of allocating another strip matrix.
+        signs = normalized_velocity.reshape(count, -1)
+        np.copysign(1.0, b, out=signs)
+        a *= signs
         np.abs(a, where=b == 0.0, out=a)
         np.abs(b, out=b)
         return a, b, inverse_cap
@@ -1384,23 +1423,21 @@ class ToppraTrajectory:
             raise RuntimeError("TOPPRA forward pass violates interval constraints")
         conditioned = []
         violated = None
-        chunk = max(1, (1 << 14) // a.shape[1])
-        for begin in range(0, a.shape[0], chunk):
-            end = min(a.shape[0], begin + chunk)
-            left = a[begin:end] * x[begin:end, None]
-            right = b[begin:end] * x[begin + 1 : end + 1, None]
+        for rows in _interval_blocks(len(a), a.shape[1]):
+            left = a[rows] * x[:-1][rows, None]
+            right = b[rows] * x[1:][rows, None]
             tolerance = 1e-10 * np.maximum(1.0, np.maximum(np.abs(left), np.abs(right)))
             residual = np.abs(left + right) - 1.0
             if np.any(residual > tolerance):
                 failures = residual > tolerance
                 if violated is None:
                     violated = []
-                violated.append(begin + np.flatnonzero(np.any(failures, axis=1)))
+                violated.append(rows.start + np.flatnonzero(np.any(failures, axis=1)))
             # Below this product scale, rounding has ample headroom against
             # the physical acceleration check's 1e-8 tolerance.
             if np.max(tolerance, initial=0.0) > 1e-5:
                 conditioned.append(
-                    begin + np.flatnonzero(np.any(tolerance > 1e-5, axis=1))
+                    rows.start + np.flatnonzero(np.any(tolerance > 1e-5, axis=1))
                 )
         result = np.concatenate(conditioned) if conditioned else np.empty(0, dtype=int)
         if violated is not None:
