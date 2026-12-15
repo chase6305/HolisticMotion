@@ -122,8 +122,52 @@ def test_complete_projection_keeps_minima_across_strip_blocks(count, dtype):
     inverse_cap = np.ones(4, dtype=dtype)
     expected = _complete_caps(aa, bb, inverse_cap)
     with np.errstate(all="raise"):
-        actual = toppra._pair_projection_caps(aa, bb, inverse_cap)
+        pairs = toppra._pair_projection_caps(aa, bb)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    without_velocity = _complete_caps(aa, bb, np.zeros_like(inverse_cap))
+    assert pairs.astype(float).tobytes() == without_velocity.tobytes()
     assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("count", [15, 16, 17, 47, 48])
+def test_near_ties_are_retained_on_both_sides_of_screening(count):
+    # The velocity cap can lose by a single ulp. In the other row two
+    # nearly identical lower endpoints compete for the same upper one.
+    # Repeat the rows to exercise screening even on narrower matrices.
+    columns = np.arange(count)
+    bb = np.stack(
+        [np.array([0.9, 0.5])[columns % 2], np.array([0.1, 0.7, 0.4])[columns % 3]]
+    )
+    aa = np.stack(
+        [
+            np.array([-0.8, -0.6])[columns % 2],
+            -2.0 * bb[1] + np.array([0.1, -0.1, 0.1])[columns % 3],
+        ]
+    )
+    aa, bb = np.tile(aa, (72, 1)), np.tile(bb, (72, 1))
+    inverse_cap = np.tile([0.1, 0.0], 72)
+    with np.errstate(all="raise"):
+        expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert expected[0] < 10.0
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_velocity_winner_needs_no_pair_table(monkeypatch):
+    # At x=y the strip residuals are small. The velocity projection
+    # therefore wins over all pairs even though the strips are distinct.
+    bb = np.linspace(0.1, 2.0, 1536)[None, :]
+    aa = 0.01 - bb
+    inverse_cap = np.array([1.0])
+    expected = np.min((bb + 1.0) / -aa)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a certified velocity winner needs no pair indices")
+
+    monkeypatch.setattr(np, "triu_indices", unexpected)
+    with np.errstate(all="raise"):
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual[0] == expected
 
 
 def test_velocity_only_projection_has_no_coupled_bound():
@@ -245,6 +289,26 @@ def test_exact_candidate_duplicates_preserve_distinct_and_nearby_normals(
     inverse_cap = np.ones(1)
     with np.errstate(all="raise"):
         expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_ambiguous_rows_can_have_different_numbers_of_distinct_strips(monkeypatch):
+    # At x=1 the positive and negative strips meet at -y/x=0. All
+    # constraints tie, but each row has only a few distinct normals.
+    index = np.arange(96)[None, :] % np.array([[2], [8], [24]])
+    aa = np.where(index % 2, 1.0, -1.0)
+    bb = index + 0.5
+    inverse_cap = np.zeros(3)
+    expected = _complete_caps(aa, bb, inverse_cap)
+    original = np.triu_indices
+
+    def bounded(n, k=0, m=None):
+        assert n <= 24
+        return original(n, k=k, m=m)
+
+    monkeypatch.setattr(np, "triu_indices", bounded)
+    with np.errstate(all="raise"):
         actual = toppra._projection_caps(aa, bb, inverse_cap)
     assert actual.tobytes() == expected.tobytes()
 

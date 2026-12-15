@@ -343,13 +343,19 @@ constraints. When most joints are stationary, NumPy can fit the spline
 to just the moving joints and restore the original column order at sampling
 time. Chord lengths still use the complete waypoint vectors.
 
-For larger float64 problems, projection uses conservative rounding bounds to
-screen pairs of acceleration constraints. Small problems, uncertain candidates
+For large float64 projections, adding `b` to `a` leaves every pair determinant
+unchanged. The reciprocal of any pair's speed-squared bound is therefore at
+most `max(abs(a + b))`. When the velocity constraint already gives a tighter
+bound, NumPy can skip all pairs in the interval. Otherwise each strip with
+`b > 0` gives an interval for `-y/x` at the current positive bound on `x`.
+Only pairs whose lower and upper endpoints can meet or cross can tighten it.
+
+Both tests include a rounding allowance. Small problems, uncertain candidates
 and coefficients outside the guarded range use complete pair elimination.
 This fallback still takes quadratic work in the number of strips. It visits
 blocks of up to 128 strips per side, bounding the temporary pair arrays even
-for a single wide interval. Exact difference strips skip determinants known
-to cancel to zero.
+for a single wide interval. Exact difference strips can skip determinants
+known to cancel to zero.
 
 After construction the trajectory retains the spline and the immutable timing
 snapshot. It shares the snapshot's grid and releases the grid derivative arrays

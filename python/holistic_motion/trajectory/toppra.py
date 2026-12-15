@@ -20,6 +20,7 @@ from .._validation import finite_scalar, real_array
 _MAX_PATH_SPEED = np.sqrt(np.finfo(float).max)
 _MIN_INVERSE_CAP = 1.0 / float(np.finfo(float).max)
 _LARGE_GEOMETRY = np.sqrt(np.finfo(float).max) / 16.0
+_PROJECTION_ROUNDOFF = 128.0 * np.finfo(float).eps
 
 
 def _scale_units(
@@ -409,12 +410,12 @@ def _check_finite_constraints(a, b, inverse_cap):
         raise ValueError("path speed constraints must be finite")
 
 
-def _velocity_projection_caps(aa, bb, velocity):
-    # Only the negative-y side of a strip can pair with the velocity cap
-    # on y, and only a positive coefficient of x constrains its maximum.
-    divisor = np.abs(aa) * velocity
-    valid = (((aa < 0.0) & (bb > 0.0)) | ((aa > 0.0) & (bb < 0.0))) & (divisor > 0.0)
-    bound = np.abs(bb) + velocity
+def _velocity_projection_caps(a, b, inverse_cap):
+    # For b > 0, combine -a*x - b*y <= 1 with inverse_cap*y <= 1.
+    # Only a strictly positive divisor imposes an upper bound on x.
+    divisor = a * (-inverse_cap)
+    valid = (divisor > 0.0) & (b > 0.0)
+    bound = b + inverse_cap
     np.divide(bound, divisor, out=bound, where=valid)
     bound[~valid] = np.inf
     return bound.min(axis=1, initial=np.inf)
@@ -459,20 +460,15 @@ def _cross_block_caps(ai, bi, aj, bj):
     return bound.min(axis=(1, 2))
 
 
-def _pair_projection_caps(
-    a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
-) -> np.ndarray:
-    """Eliminate y from symmetric strips in bounded blocks.
+def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Eliminate y from every distinct pair of symmetric strips.
 
-    Each distinct pair of strips gives
-    |a_i*b_j - b_i*a_j|*x <= |b_i| + |b_j|. Include the
-    positive-y velocity half-plane separately. The scalar backward solve
-    retains zero-b bounds.
+    Each pair with nonzero b gives |a_i*b_j - b_i*a_j|*x <= |b_i| + |b_j|.
+    The backward solve accounts for the strips with zero b.
     """
-    _check_finite_constraints(a, b, inverse_cap)
     count = a.shape[1]
-    if count == 0:
-        return np.full(a.shape[0], np.inf)
+    if count < 2:
+        return np.full(len(a), np.inf, dtype=b.dtype)
     # Balance the strip blocks so a single trailing column does not force
     # an extra small rectangle for every interval. Each side is at most 128.
     max_width = 128
@@ -503,205 +499,188 @@ def _pair_projection_caps(
                 cross = _cross_block_caps(aa, bb, a[rows, columns], b[rows, columns])
                 np.minimum(best, cross, out=best)
 
-    chunk = max(1, min(4096, target // count))
-    for offset in range(0, a.shape[0], chunk):
-        rows = slice(offset, offset + chunk)
-        velocity = _velocity_projection_caps(a[rows], b[rows], inverse_cap[rows, None])
-        np.minimum(result[rows], velocity, out=result[rows])
-    return result.astype(float, copy=False)
+    return result
 
 
 def _projection_caps(
     a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
 ) -> np.ndarray:
-    """Screen large float64 problems before the complete pair elimination."""
+    """Project the strips and the independent y limit onto the x axis."""
 
-    count = a.shape[1]
-    if count < 48 or a.dtype != np.float64 or b.dtype != np.float64:
-        return _pair_projection_caps(a, b, inverse_cap)
     _check_finite_constraints(a, b, inverse_cap)
-    result = np.empty(a.shape[0])
-    # Keep each normal matrix near 64 KiB, independently of the row count.
-    chunk = max(1, min(4096, (1 << 13) // count))
-    for offset in range(0, a.shape[0], chunk):
-        result[offset : offset + chunk] = _screened_projection_caps(
-            a[offset : offset + chunk],
-            b[offset : offset + chunk],
-            inverse_cap[offset : offset + chunk],
+    count = a.shape[1]
+    if count == 0:
+        return np.full(len(a), np.inf)
+    # For short, narrow problems a single pass over the pairs is cheaper
+    # than building candidate masks. Wide problems can also contain many
+    # exact difference strips, which have zero pair determinants.
+    pairs = count * (count - 1) // 2
+    use_screen = (
+        a.dtype == np.float64
+        and b.dtype == np.float64
+        and count >= 16
+        and (count >= 48 or len(a) * pairs > 1 << 14)
+    )
+    result = np.empty(len(a), dtype=b.dtype)
+    for rows in _interval_blocks(len(a), count):
+        aa, bb = a[rows], b[rows]
+        # The solver already orients b toward positive y. Other equivalent
+        # strip orientations give identical absolute determinants.
+        if np.any(bb < 0.0):
+            aa = np.where(bb < 0.0, -aa, aa)
+            bb = np.abs(bb)
+        best = _velocity_projection_caps(aa, bb, inverse_cap[rows, None])
+        if use_screen:
+            _tighten_projection(aa, bb, best)
+        else:
+            np.minimum(_pair_projection_caps(aa, bb), best, out=best)
+        result[rows] = best
+    return result.astype(float, copy=False)
+
+
+def _tighten_projection(a, b, best):
+    """Skip rows where the velocity bound already beats every strip pair."""
+
+    # Guard both factors. Nonzero products and differences of distinct
+    # rounded products stay in the normal float64 range.
+    magnitude = np.abs(a)
+    scale = np.maximum(magnitude, b).max(axis=1)
+    guarded = scale <= 1e100
+    if min(magnitude.min(), b.min()) < 1e-100:
+        tiny = ((magnitude > 0.0) & (magnitude < 1e-100)) | ((b > 0.0) & (b < 1e-100))
+        guarded &= ~tiny.any(axis=1)
+    del magnitude
+    # Adding b to a leaves every determinant unchanged. The inverse cap
+    # is therefore at most max |a+b|, often small on a fine grid.
+    with np.errstate(divide="ignore", under="ignore", over="ignore"):
+        margin = _PROJECTION_ROUNDOFF * scale
+        upper = np.max(np.abs(a + b), axis=1) + margin
+        needed = ~(guarded & (upper < 1.0 / best))
+    if not needed.any():
+        return
+    if a.shape[1] >= 48:
+        # Exact difference strips give zero pair determinants even when
+        # their coefficients are outside the screening range.
+        needed &= ~np.all(a == -b, axis=1)
+    direct = needed & ~guarded
+    if direct.any():
+        best[direct] = np.minimum(
+            _pair_projection_caps(a[direct], b[direct]), best[direct]
         )
-    return result
+    refine = needed & guarded
+    if refine.any():
+        rows = slice(None) if refine.all() else refine
+        best[rows] = _envelope_caps(a[rows], b[rows], best[rows])
 
 
-def _screened_projection_caps(
-    a: np.ndarray, b: np.ndarray, inverse_cap: np.ndarray
-) -> np.ndarray:
-    """Retain every pair that can improve a pilot cap, or use all pairs.
+def _envelope_caps(a, b, best):
+    """Restrict exact elimination to pairs that can still tighten best.
 
-    With c = a*sign(b), d = abs(b), and any center z, a pair's inverse cap
-    is at most max(abs(c_i+d_i*z), abs(c_j+d_j*z)). Exclude a pair only when
-    both normals fall below the inverse pilot by a floating-point margin.
-    Coefficient guards keep products normal and finite; uncertain rows use
-    the complete elimination. The pilot search need not converge.
+    For x>0 set t=1/x. Each b>0 bounds -y/x between (a-t)/b and
+    (a+t)/b. If a pair improves the current cap, one lower endpoint
+    must reach the other upper endpoint at t=1/best. Decreasing t
+    conservatively keeps ties and pairs affected by rounding.
     """
 
-    count = a.shape[1]
-    # Exact opposite normals constrain only y-x. Their pair determinants
-    # cancel bit for bit, including when their magnitudes differ by joint.
-    unrestricted = np.all(a == -b, axis=1)
-    nonzero = b != 0.0
-    c, d = a * np.sign(b), np.abs(b)
-    maximum = np.maximum(np.max(np.abs(c), axis=1), np.max(d, axis=1))
-    minimum = np.minimum(
-        np.min(np.where(c != 0.0, np.abs(c), np.inf), axis=1),
-        np.min(np.where(nonzero, d, np.inf), axis=1),
+    row = np.arange(len(a))
+    valid = b > 0.0
+    dense = valid.all()
+
+    def pair_cap(first, second):
+        ai, bi = a[row, first], b[row, first]
+        aj, bj = a[row, second], b[row, second]
+        determinant = np.abs(ai * bj - bi * aj)
+        mask = determinant > 0.0
+        if not dense:
+            mask &= (bi > 0.0) & (bj > 0.0)
+        return np.divide(bi + bj, determinant, out=np.full(len(a), np.inf), where=mask)
+
+    # Use the residual extremes on fine grids and the largest coefficients
+    # when joint scales differ widely. Both proposals evaluate actual pairs.
+    residual = a + b
+    if not dense:
+        residual[~valid] = 0.0
+    best = np.minimum(best, pair_cap(residual.argmax(axis=1), residual.argmin(axis=1)))
+    largest = np.abs(a).argmax(axis=1)
+    scale = np.abs(a[row, largest])
+    best = np.minimum(best, pair_cap(largest, b.argmax(axis=1)))
+
+    # Any exact inverse pair cap is at most M=max|a|. The absolute error
+    # in the two products and subtraction is bounded by 4 eps*M*(b_i+b_j),
+    # even at a tie. Clipping t at 2*M keeps both endpoint numerators
+    # within 3*M. Allow 128 eps*M for the determinant, sum, division,
+    # reciprocal and rounded endpoints below. The search only improves
+    # the proposal. The final candidate test does not require convergence.
+    margin = _PROJECTION_ROUNDOFF * scale
+    lower, upper = residual, np.empty_like(residual)
+    for _ in range(6):
+        with np.errstate(under="ignore", over="ignore", divide="ignore"):
+            threshold = np.minimum(1.0 / best, 2.0 * scale) - margin
+        np.subtract(a, threshold[:, None], out=lower)
+        np.add(a, threshold[:, None], out=upper)
+        if dense:
+            lower /= b
+            upper /= b
+        else:
+            np.divide(lower, b, out=lower, where=valid)
+            np.divide(upper, b, out=upper, where=valid)
+            lower[~valid] = -np.inf
+            upper[~valid] = np.inf
+        left = lower.argmax(axis=1)
+        right = upper.argmin(axis=1)
+        candidate = pair_cap(left, right)
+        if not (candidate < best).any():
+            break
+        np.minimum(best, candidate, out=best)
+
+    # A unique possible pair was already evaluated above. If one side has
+    # few candidates, comparing those against all columns covers every pair.
+    left_mask = lower >= upper[row, right, None]
+    right_mask = upper <= lower[row, left, None]
+    del residual, lower, upper
+    left_count = left_mask.sum(axis=1)
+    right_count = right_mask.sum(axis=1)
+    ambiguous = np.maximum(left_count, right_count) > 1
+    small = ambiguous & (np.minimum(left_count, right_count) <= 8)
+    if small.any():
+        selected = np.where((left_count <= right_count)[:, None], left_mask, right_mask)
+        rows, columns = np.nonzero(small[:, None] & selected)
+        for block in _interval_blocks(len(rows), a.shape[1]):
+            indices, chosen = rows[block], columns[block]
+            caps = _cross_block_caps(
+                a[indices],
+                b[indices],
+                a[indices, chosen, None],
+                b[indices, chosen, None],
+            )
+            np.minimum.at(best, indices, caps)
+        ambiguous &= ~small
+    if ambiguous.any():
+        rows = slice(None) if ambiguous.all() else ambiguous
+        keep = left_mask[rows] | right_mask[rows]
+        caps = _distinct_pair_caps(a[rows], b[rows], keep)
+        best[rows] = np.minimum(best[rows], caps)
+    return best
+
+
+def _distinct_pair_caps(a, b, keep):
+    """Eliminate all remaining pairs after coalescing identical strips."""
+    # Sort candidates first and merge exact duplicates only. They give the
+    # same rounded determinant against every other column. Extra columns in
+    # shorter rows are original strips and cannot lower the complete minimum.
+    order = np.lexsort((b, a, ~keep), axis=1)
+    a = np.take_along_axis(a, order, axis=1)
+    b = np.take_along_axis(b, order, axis=1)
+    keep = np.take_along_axis(keep, order, axis=1)
+    keep[:, 1:] &= (a[:, 1:] != a[:, :-1]) | (b[:, 1:] != b[:, :-1])
+    width = np.count_nonzero(keep, axis=1).max()
+    del order
+    if width == a.shape[1]:
+        return _pair_projection_caps(a, b)
+    order = np.argsort(~keep, axis=1)[:, :width]
+    return _pair_projection_caps(
+        np.take_along_axis(a, order, axis=1), np.take_along_axis(b, order, axis=1)
     )
-    eligible = (
-        ~unrestricted
-        & (maximum <= 1e100)
-        & (minimum >= 1e-100)
-        & (np.sum(nonzero, axis=1) >= 2)
-    )
-    result = np.full(a.shape[0], np.inf)
-    indices = np.flatnonzero(eligible)
-    if indices.size:
-        cc, dd, nz = c[indices], d[indices], nonzero[indices]
-        del c, d, nonzero, maximum, minimum
-        r = np.divide(cc, dd, out=np.zeros_like(cc), where=nz)
-        w = np.divide(1.0, dd, out=np.zeros_like(dd), where=nz)
-        row = np.arange(indices.size)
-        high = np.argmax(np.where(nz, r, -np.inf), axis=1)
-        low = np.argmin(np.where(nz, r, np.inf), axis=1)
-
-        def pair_cap(first, second):
-            left, right = np.minimum(first, second), np.maximum(first, second)
-            ai, aj = a[indices, left], a[indices, right]
-            bi, bj = b[indices, left], b[indices, right]
-            determinant = np.abs(ai * bj - bi * aj)
-            return np.divide(
-                np.abs(bi) + np.abs(bj),
-                determinant,
-                out=np.full(indices.size, np.inf),
-                where=determinant > 0.0,
-            )
-
-        # Improve the pilot by intersecting upper/lower residual envelopes.
-        # This is a bounded search for candidates, never a feasibility test.
-        best = pair_cap(high, low)
-        for _ in range(8):
-            inverse = np.divide(
-                1.0,
-                best,
-                out=np.zeros_like(best),
-                where=np.isfinite(best) & (best > 0.0),
-            )
-            # A negligible pilot term can underflow even when every original
-            # pair operation is normal. Keep the caller's policy for the LP.
-            with np.errstate(under="ignore"):
-                weighted = inverse[:, None] * w
-            h = np.argmax(np.where(nz, r - weighted, -np.inf), axis=1)
-            l = np.argmin(np.where(nz, r + weighted, np.inf), axis=1)
-            del weighted
-            candidate = pair_cap(h, l)
-            improved = candidate < best
-            if not np.any(improved):
-                break
-            best[improved] = candidate[improved]
-            high[improved], low[improved] = h[improved], l[improved]
-        inverse = np.divide(
-            1.0, best, out=np.zeros_like(best), where=np.isfinite(best) & (best > 0.0)
-        )
-        center = -(cc[row, high] + cc[row, low]) / (dd[row, high] + dd[row, low])
-        magnitude = np.max(np.abs(cc), axis=1) + np.max(dd, axis=1) * np.abs(center)
-        # Residual, determinant, sum, division and reciprocal errors together
-        # are bounded by 32 eps times this magnitude in the guarded range.
-        # A 128 eps gap leaves room for their rounding in either direction.
-        tolerance = 128.0 * np.finfo(float).eps * np.maximum(magnitude, inverse)
-        with np.errstate(under="ignore"):
-            residual = np.abs(cc + dd * center[:, None])
-        active = nz & (residual >= inverse[:, None] - tolerance[:, None])
-        active[row, high] = True
-        active[row, low] = True
-        active_count = np.count_nonzero(active, axis=1)
-        crowded = np.flatnonzero(active_count > 8)
-        if crowded.size:
-            # Equal oriented normals yield bit-identical absolute determinants
-            # against every other strip. Keep one exact representative while
-            # all original strips remain in the backward/forward solves.
-            crowded_c, crowded_d = cc[crowded], dd[crowded]
-            crowded_active = active[crowded]
-            order = np.lexsort((crowded_d, crowded_c, ~crowded_active), axis=1)
-            sorted_c = np.take_along_axis(crowded_c, order, axis=1)
-            sorted_d = np.take_along_axis(crowded_d, order, axis=1)
-            keep = np.empty_like(crowded_active)
-            keep[:, 0] = True
-            keep[:, 1:] = (sorted_c[:, 1:] != sorted_c[:, :-1]) | (
-                sorted_d[:, 1:] != sorted_d[:, :-1]
-            )
-            keep &= np.take_along_axis(crowded_active, order, axis=1)
-            unique = np.empty_like(crowded_active)
-            np.put_along_axis(unique, order, keep, axis=1)
-            active[crowded] = unique
-            active_count[crowded] = np.count_nonzero(unique, axis=1)
-            del (
-                crowded_c,
-                crowded_d,
-                crowded_active,
-                order,
-                sorted_c,
-                sorted_d,
-                keep,
-                unique,
-            )
-        accepted = (
-            ((np.isfinite(best) & (best > 0.0)) | (active_count == 1))
-            & np.isfinite(magnitude)
-            & (active_count <= 8)
-        )
-        eligible[indices[~accepted]] = False
-        accepted_rows, columns = np.nonzero(active & accepted[:, None])
-        selected_rows = indices[accepted_rows]
-        del cc, dd, nz, r, w, residual, active, center, magnitude, tolerance
-        chunk = max(1, (1 << 13) // count)
-        for offset in range(0, columns.size, chunk):
-            rows = selected_rows[offset : offset + chunk]
-            selected = columns[offset : offset + chunk]
-            selected_a = a[rows, selected, None]
-            selected_b = b[rows, selected, None]
-            # Multiplication is commutative, and reversing the subtraction
-            # changes only its sign. The absolute determinant and positive
-            # sum therefore retain the complete pair formula's bits.
-            determinant = a[rows]
-            product = b[rows]
-            determinant *= selected_b
-            product *= selected_a
-            determinant -= product
-            del product
-            np.abs(determinant, out=determinant)
-            bound = b[rows]
-            valid = (bound != 0.0) & (selected_b != 0.0) & (determinant > 0.0)
-            np.abs(bound, out=bound)
-            bound += np.abs(selected_b)
-            np.divide(bound, determinant, out=bound, where=valid)
-            bound[~valid] = np.inf
-            np.minimum.at(result, rows, np.min(bound, axis=1))
-            del determinant, bound, valid
-
-        eligible[indices[accepted]] = True
-    eligible |= unrestricted
-    if np.all(~eligible):
-        return _pair_projection_caps(a, b, inverse_cap)
-    if np.any(~eligible):
-        result[~eligible] = _pair_projection_caps(
-            a[~eligible], b[~eligible], inverse_cap[~eligible]
-        )
-    if np.any(eligible):
-        result[eligible] = np.minimum(
-            result[eligible],
-            _velocity_projection_caps(
-                a[eligible], b[eligible], inverse_cap[eligible, None]
-            ),
-        )
-    return result
 
 
 @dataclass(frozen=True)
