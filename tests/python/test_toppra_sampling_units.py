@@ -189,10 +189,15 @@ def test_samples_just_before_the_end_keep_the_remaining_motion(
     with np.errstate(all="raise"):
         values = trajectory.sample(np.r_[end, times, 0.0, times[0], 2.0 * end])
     single = trajectory.sample(times[0])
+    # Cross a sampling block boundary with every query anchored at the
+    # endpoint. Repeated terminal rows must still return the exact waypoint.
+    indices = np.resize([1, 2, 3, 0], 17001)
+    packed = trajectory.sample(np.r_[end, times][indices])
     for order, (actual, target) in enumerate(zip(values, expected)):
         np.testing.assert_allclose(actual[1:4, -1], target, rtol=2e-14, atol=0.0)
         np.testing.assert_array_equal(actual[:, :-1], 7.0 if order == 0 else 0.0)
         np.testing.assert_array_equal(single[order][0], actual[1])
+        assert packed[order].tobytes() == actual[indices].tobytes()
         np.testing.assert_array_equal(actual[-2], actual[1])
         np.testing.assert_array_equal(actual[-1], actual[0])
 

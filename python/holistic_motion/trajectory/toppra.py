@@ -2539,39 +2539,76 @@ class ToppraTrajectory:
             )
         return q, velocity, acceleration
 
+    def _sample_nodes(self, elapsed, single: bool):
+        """Select timing nodes, exact endpoints and rows near the end."""
+        times = self._result.times
+        last = times.size - 1
+        # When every query uses the last node, evaluate its derivatives
+        # just once. Check the first query before scanning the whole block.
+        if (
+            not single
+            and elapsed.size > 1
+            and self._tail_time <= elapsed[0] < times[-1]
+            and self._slow_steps is None
+            and np.geterr()["under"] == "ignore"
+        ):
+            earliest = elapsed.min()
+            if earliest >= self._tail_time and times[-1] - earliest < 0.5 * (
+                times[-1] - times[-2]
+            ):
+                return last, (elapsed == times[-1]).nonzero()[0], slice(None)
+
+        # Use the prescribed speed at the terminal node. Reintegrating
+        # from its predecessor can lose small end speeds to cancellation.
+        node = times[1:].searchsorted(elapsed, side="right")
+        if single:
+            terminal = node == last
+            if terminal or elapsed < self._tail_time:
+                return node, terminal, None
+            rows = slice(None)
+            near = elapsed
+        else:
+            candidates = (elapsed >= self._tail_time).nonzero()[0]
+            # Uniform sampling usually includes just the terminal sample.
+            if not candidates.size or (
+                candidates.size == 1 and elapsed[candidates[0]] >= times[-1]
+            ):
+                return node, candidates, None
+            interior = elapsed[candidates] < times[-1]
+            rows, terminal = candidates[interior], candidates[~interior]
+            if not rows.size:
+                return node, terminal, None
+            near = elapsed[rows]
+
+        # Use the closer endpoint on the last timing interval. Earlier
+        # rows on clustered grids keep their own speed and acceleration.
+        reverse = times[-1] - near < 0.5 * (times[-1] - times[-2])
+        if single:
+            if reverse:
+                node = last
+        else:
+            node[rows[reverse]] = last
+            # The indices from nonzero are sorted and unique. Use views
+            # for consecutive rows to avoid copying the joint derivatives.
+            begin = int(rows[0])
+            if rows[-1] == begin + rows.size - 1:
+                rows = slice(begin, begin + rows.size)
+        return node, terminal, rows
+
     def _sample_path(self, query: np.ndarray, *, single: bool):
         """Evaluate the time law at one instant or a column of instants."""
         result = self.result
         if single:
             # NumPy's clipping of negative zero depends on the version.
             # Match the batch operation at the lower endpoint.
-            elapsed = min(query[0], result.duration)
+            elapsed = query[0]
             if elapsed <= 0.0:
                 elapsed = query.clip(0.0, result.duration)[0]
+            elif elapsed > result.duration:
+                elapsed = result.duration
         else:
             elapsed = query.clip(0.0, result.duration)
-        # Use the prescribed speed at the terminal node. Reintegrating the
-        # last interval can lose a small end speed to cancellation. Only
-        # acceleration needs to fall back to the preceding interval.
-        node = result.times[1:].searchsorted(elapsed, side="right")
-        rows = None
-        if single:
-            terminal = node == self._grid.size - 1
-        else:
-            terminal = (elapsed >= self._tail_time).nonzero()[0]
-            # A uniform batch usually includes just the terminal sample.
-            if terminal.size and (
-                terminal.size > 1 or elapsed[terminal[0]] < result.duration
-            ):
-                interior = elapsed[terminal] < result.duration
-                rows = terminal[interior]
-                terminal = terminal[~interior]
-                # Use the closer endpoint on the last timing interval.
-                # Earlier rows keep their own speed and acceleration.
-                reverse = result.duration - elapsed[rows] < 0.5 * (
-                    result.duration - result.times[-2]
-                )
-                node[rows[reverse]] = self._grid.size - 1
+        node, terminal, rows = self._sample_nodes(elapsed, single)
         elapsed -= result.times[node]
         start = self._grid[node]
         if self._speed_scale != 1.0 or self._slow_steps is not None:
@@ -2581,10 +2618,15 @@ class ToppraTrajectory:
         else:
             speed = result.path_speeds[node]
             accelerations = result.path_accelerations
-        if single:
-            node = min(node, len(accelerations) - 1)
-        else:
-            np.minimum(node, len(accelerations) - 1, out=node)
+        # The terminal node takes the acceleration of the previous step.
+        one_node = not isinstance(node, np.ndarray)
+        if one_node:
+            if node == accelerations.size:
+                node -= 1
+        elif rows is not None:
+            np.minimum(node, accelerations.size - 1, out=node)
+        elif terminal.size:
+            node[terminal] = accelerations.size - 1
         accel = accelerations[node]
         slow = None
         if self._slow_steps is not None:
@@ -2592,19 +2634,31 @@ class ToppraTrajectory:
             speed[slow] *= _SLOW_SPEED_FACTOR
             elapsed[slow] /= _SLOW_SPEED_FACTOR
         tail = None
-        if rows is not None and rows.size:
-            dt = elapsed[rows]
+        if rows is not None:
+            if one_node:
+                dt, anchor, rate, u, interval = elapsed, start, speed, accel, node
+            else:
+                dt, anchor = elapsed[rows], start[rows]
+                rate, u, interval = speed[rows], accel[rows], node[rows]
             with np.errstate(under="ignore"):
-                change = accel[rows] * dt
-                offset = (start[rows] - 1.0) + dt * (speed[rows] + 0.5 * change)
-            interval = node[rows]
-            offset.clip(
-                self._grid[interval] - 1.0, self._grid[interval + 1] - 1.0, out=offset
-            )
-            tail = rows, offset[:, None]
-            speed[rows] += change
+                change = u * dt
+                offset = (anchor - 1.0) + dt * (rate + 0.5 * change)
+            left = self._grid[interval] - 1.0
+            right = self._grid[interval + 1] - 1.0
             # Evaluate the spline at s = 1 and shift its polynomial
             # directly by the offset without rounding 1 + offset.
+            if single:
+                offset = min(max(offset, left), right)
+                speed = max(speed + change, 0.0)
+                return 1.0, speed, accel, terminal, slow, (rows, offset)
+            offset.clip(left, right, out=offset)
+            tail = rows, offset[:, None]
+            if one_node:
+                # No absolute path coordinates are needed. Shift each
+                # sample from the same endpoint by its own offset.
+                speed = np.maximum(0.0, speed + change)[:, None]
+                return None, speed, np.full(speed.shape, accel), terminal, slow, tail
+            speed[rows] += change
             elapsed[rows] = 0.0
         s = start + speed * elapsed + 0.5 * accel * np.square(elapsed)
         speed += accel * elapsed
@@ -2630,7 +2684,6 @@ class ToppraTrajectory:
             and q is None
             and self._slow_steps is None
             and np.geterr()["under"] == "ignore"
-            and not (self._tail_time <= query[0] < self.duration)
         )
         s, speed, accel, terminal, slow, tail = self._sample_path(query, single=single)
         coordinate_scale = self._path_model._coefficient_scale
@@ -2649,22 +2702,35 @@ class ToppraTrajectory:
             # Preserve the signed zeros from adding the zero curvature
             # terms of the general spline.
             slope = slope + 0.0
-            q = np.multiply(s, slope, out=q)
-            if coordinate_scale is not None:
-                with np.errstate(under="ignore"):
-                    q *= coordinate_scale
-            q += self.waypoints[0]
+            if s is None:
+                if q is None:
+                    q = np.empty((query.size, self.dof))
+            else:
+                q = np.multiply(s, slope, out=q)
+                if coordinate_scale is not None:
+                    with np.errstate(under="ignore"):
+                        q *= coordinate_scale
+                q += self.waypoints[0]
             if tail is not None:
                 self._shift_from_end(tail, q, slope)
             velocity = np.multiply(slope, speed, out=velocity)
             acceleration = np.multiply(slope, accel, out=acceleration)
             acceleration += 0.0
         else:
-            # The velocity output is scratch during evaluation. The
-            # returned first derivative can be reused for acceleration.
-            q, first, acceleration = self._path_model._evaluate(
-                s, position=q, second=acceleration, scratch=velocity
-            )
+            if s is None:
+                _, tangent, curvature = self._path_model._evaluate(1.0)
+                shape = (query.size, tangent.shape[1])
+                if q is None:
+                    q, acceleration = np.empty(shape), np.empty(shape)
+                first = np.empty(shape)
+                first[:] = tangent
+                acceleration[:] = curvature
+            else:
+                # The velocity output is scratch during evaluation. The
+                # returned first derivative can be reused for acceleration.
+                q, first, acceleration = self._path_model._evaluate(
+                    s, position=q, second=acceleration, scratch=velocity
+                )
             if tail is not None:
                 self._shift_from_end(tail, q, first, acceleration)
             velocity = np.multiply(first, speed, out=velocity)
@@ -2727,7 +2793,7 @@ class ToppraTrajectory:
                 # the whole last segment in the same units as _evaluate.
                 d = model.d if scale is None else model._normalized_coefficients[2]
                 slope, curvature = first[rows], second[rows]
-                cubic = offset * d[-1]
+                cubic = offset * d[-1:]
                 delta = offset * (slope + offset * (0.5 * curvature + cubic))
                 first[rows] = slope + offset * (curvature + 3.0 * cubic)
                 second[rows] = curvature + 6.0 * cubic

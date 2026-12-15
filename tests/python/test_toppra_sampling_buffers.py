@@ -156,3 +156,44 @@ def test_single_samples_match_batched_clipping_and_interval_selection(
         for single, batch in zip(trajectory.sample([time]), expected):
             assert single.shape == (1, dof)
             assert single.tobytes() == batch[i].tobytes()
+
+
+@pytest.mark.parametrize("dof,scale", [(3, 1.0), (3, 1e200), (16, 1e200)])
+def test_clustered_end_samples_match_across_row_layouts(dof, scale):
+    points = np.full((4, dof), -0.0)
+    points[:, 0] = [0.0, 0.2, 0.6, 1.0]
+    points[:, -1] = [1.0, 0.3, 0.5, 0.0]
+    cluster = 1.0 - np.array([90, 30, 10, 5, 3, 1, 0]) * 2.0**-39
+    trajectory = ToppraTrajectory(
+        points * scale,
+        np.full(dof, scale),
+        np.full(dof, 2.0 * scale),
+        gridpoints=np.r_[0.0, 0.2, 0.75, cluster],
+        start_path_velocity=0.125,
+        end_path_velocity=0.25,
+    )
+    # Cross a timing node and the switch to integrating from the endpoint.
+    node, last, end = trajectory.result.times[[-4, -2, -1]]
+    middle = last + 0.5 * (end - last)
+    times = np.array(
+        [
+            np.nextafter(node, 0.0),
+            node,
+            np.nextafter(node, end),
+            np.nextafter(middle, last),
+            middle,
+            np.nextafter(middle, end),
+            np.nextafter(end, 0.0),
+        ]
+    )
+    separate = [trajectory.sample(time) for time in times]
+    consecutive = trajectory.sample(np.r_[0.0, times, end])
+    # Interleaving terminal and earlier samples forces noncontiguous writes.
+    edges = np.resize([-1, 0], times.size)
+    interleaved = np.column_stack((times, trajectory.result.times[edges]))
+    scattered = trajectory.sample(interleaved.ravel())
+    for order, batch in enumerate(consecutive):
+        expected = np.concatenate([values[order] for values in separate])
+        assert batch[1:-1].tobytes() == expected.tobytes()
+        assert scattered[order][::2].tobytes() == expected.tobytes()
+        assert scattered[order][1::2].tobytes() == batch[edges].tobytes()
