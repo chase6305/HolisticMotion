@@ -224,19 +224,28 @@ class _NaturalCubicPath:
         return position, first, second
 
     def _evaluate(
-        self, value: float | np.ndarray, *, position=None, second=None
+        self, value: float | np.ndarray, *, position=None, second=None, scratch=None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Keep large-coordinate derivatives normalized until needed."""
 
         coefficients = self._normalized_coefficients
         if coefficients is None:
             coefficients = (self.b, self.c, self.d)
-        if np.isscalar(value) and position is None and second is None:
-            # One time sample needs only row views. Evaluate with fresh
-            # arithmetic results so no output can mutate the spline.
-            value = float(value)
-            i = self.grid[1:-1].searchsorted(value, side="right")
-            delta = value - self.grid[i]
+        # Index one coefficient row without gathering a copy. Keep
+        # array arithmetic for mixed dtypes to preserve promotion.
+        direct = np.isscalar(value) and self.grid.dtype == self.a.dtype == np.float64
+        if (
+            position is None
+            and second is None
+            and (direct or (self.a.shape[1] == 1 and np.size(value) == 1))
+        ):
+            if direct:
+                value = float(value)
+                i = self.grid[1:-1].searchsorted(value, side="right")
+                delta = value - self.grid[i]
+            else:
+                index, delta = self._segments(value)
+                i = index[0]
             row = slice(i, i + 1)
             a = self.a[row]
             b, c, d = coefficients[0][row], coefficients[1][row], coefficients[2][row]
@@ -249,30 +258,40 @@ class _NaturalCubicPath:
             second = twice_c + (6.0 * delta) * d
             return position, first, second
         index, delta = self._segments(value)
-        # Segment indices are already in range. Non-raising take can fill
-        # an output slice directly without buffering a second copy.
-        a = self.a.take(index, axis=0, mode="clip", out=position)
-        b, c = (block.take(index, axis=0, mode="clip") for block in coefficients[:2])
+        # Gather the cubic and quadratic coefficients first. Expand the
+        # local offset once for contiguous Horner steps across joints.
+        # Non-raising take writes directly into a supplied row block.
+        c = coefficients[1].take(index, axis=0, mode="clip", out=scratch)
         d = coefficients[2].take(index, axis=0, mode="clip", out=second)
-        # Horner steps retain their grouping while reusing the gathered
-        # coefficients. None of these buffers aliases the spline.
-        correction = delta * d
+        if d.shape[1] == 1:
+            offsets = delta
+        else:
+            offsets = (
+                position
+                if position is not None
+                else np.empty(d.shape, dtype=delta.dtype)
+            )
+            offsets[:] = delta
+        # Delay the constant and linear terms. After q_ss is complete
+        # the quadratic coefficient buffer can hold b for both q and q_s.
+        correction = offsets * d
         correction += c
-        correction *= delta
-        correction += b
-        correction *= delta
-        if self._coefficient_scale is not None:
-            correction *= self._coefficient_scale
-        a += correction
-        del correction
+        correction *= offsets
         c *= 2.0
         first = (3.0 * delta) * d
         first += c
-        first *= delta
-        first += b
-        del b
+        first *= offsets
         d *= 6.0 * delta
         d += c
+        b = coefficients[0].take(index, axis=0, mode="clip", out=c)
+        first += b
+        correction += b
+        correction *= offsets
+        if self._coefficient_scale is not None:
+            correction *= self._coefficient_scale
+        del offsets
+        a = self.a.take(index, axis=0, mode="clip", out=position)
+        a += correction
         return a, first, d
 
     def _segments(self, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -2205,10 +2224,10 @@ class ToppraTrajectory:
             acceleration = np.multiply(slope, accel, out=acceleration)
             acceleration += 0.0
         else:
-            # Both derivative buffers belong to this query. The first
-            # derivative can be reused after computing velocity.
+            # The velocity output is scratch during evaluation. The
+            # returned first derivative can be reused for acceleration.
             q, first, acceleration = self._path_model._evaluate(
-                s, position=q, second=acceleration
+                s, position=q, second=acceleration, scratch=velocity
             )
             velocity = np.multiply(first, speed, out=velocity)
             if coordinate_scale is None:

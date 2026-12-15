@@ -24,6 +24,21 @@ def test_natural_spline_interpolates_and_preserves_c2_continuity(count):
     np.testing.assert_allclose(left_second, 2.0 * path.c[1:], rtol=1e-11, atol=1e-9)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.longdouble])
+def test_combined_spline_evaluation_matches_individual_polynomials(dtype):
+    grid = np.array([0.0, 0.07, 0.31, 0.83, 1.0])
+    values = np.random.default_rng(750).normal(size=(grid.size, 7)).astype(dtype)
+    values[::2, 3], values[1::2, 3] = 0.0, -0.0
+    path = _NaturalCubicPath(grid, values)
+    times = np.r_[grid, np.linspace(0.0, 1.0, 127)][::-1]
+    for query in (times, times[20]):
+        for order, actual in enumerate(path.evaluate_all(query)):
+            expected = path.evaluate(query, order=order)
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(np.signbit(actual), np.signbit(expected))
+
+
 def test_natural_spline_two_waypoints_is_linear():
     path = _NaturalCubicPath(np.array([0.0, 1.0]), np.array([[1.0, 2.0], [3.0, -2.0]]))
     query = np.array([0.0, 0.25, 0.75, 1.0])
