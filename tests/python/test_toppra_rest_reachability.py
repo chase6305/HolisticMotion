@@ -121,3 +121,38 @@ def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
         np.testing.assert_array_equal(solve(a, b, projected, start, end), [start, end])
         with pytest.raises(RuntimeError, match="forward pass failed at gridpoint 0"):
             solve(a, b, projected, start + 5e-13, end)
+
+
+@pytest.mark.parametrize("end_x", [0.0, 0.125])
+@pytest.mark.parametrize("pattern", ["mixed", "uncapped", "tight"])
+def test_packed_transitions_match_sequential_bounds_across_chunks(pattern, end_x):
+    # Use enough rows to span several batches. Positive and negative halves
+    # encode |change in squared speed| <= 1 / coefficient.
+    from holistic_motion.trajectory.toppra import _projection_caps
+
+    count, width = 529, 33
+    generator = np.random.default_rng(3803)
+    coefficients = generator.uniform(0.1, 1.0, (count, width))
+    velocity = np.ones((count, 1))
+    if pattern == "uncapped":
+        # Local caps are infinite, while successive reachable bounds are finite.
+        velocity.fill(0.0)
+    if pattern == "tight":
+        # Nearly every step needs to be recomputed with its actual neighbor.
+        coefficients *= 1024.0
+    left, right = coefficients, -coefficients
+    if pattern == "mixed":
+        # Include rows with no coupled terms, no positive b and varying
+        # packed widths, even at the beginning and end of the input.
+        right[::3, ::2] = 0.0
+        right[::4] = 0.0
+        velocity[::4] = 0.0
+        right[1::5] = left[1::5]
+    zeros = np.zeros_like(velocity)
+    a = np.concatenate((left, -left, velocity, zeros), axis=1)
+    b = np.concatenate((right, -right, zeros, velocity), axis=1)
+    projected = _projection_caps(a, b)
+    start_x = 0.0
+    expected = solve_intervals(a, b, projected, start_x, end_x)
+    actual = ToppraTrajectory._solve_intervals(a, b, projected, start_x, end_x)
+    np.testing.assert_array_equal(actual, expected)

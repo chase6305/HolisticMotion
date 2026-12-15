@@ -221,6 +221,48 @@ def _pack_constraints(a, b, mask):
     return a[mask], b[mask], offsets
 
 
+def _forward_limits(a, b, x, stop_cap):
+    # Apply rounding before division so a tiny coefficient cannot amplify
+    # a dimensionless residual at a projected boundary.
+    rhs = a * x
+    rounding = (8.0 * np.finfo(float).eps) * np.maximum(1.0, np.abs(rhs))
+    np.subtract(1.0, rhs, out=rhs)
+    if stop_cap is None:
+        rhs += rounding
+    else:
+        stop = (np.abs(rhs) <= rounding) & (b * stop_cap > rounding)
+        rhs += rounding
+        rhs[stop] = 0.0
+    rhs /= b
+    return rhs
+
+
+def _limits_at_caps(a, b, offsets, caps, *, forward):
+    """Evaluate independent transitions assuming the neighboring cap is attained."""
+
+    lengths = np.diff(offsets)
+    chunk = max(1, (1 << 14) // int(lengths.max(initial=1)))
+    result = np.full(len(caps), np.inf)
+    # A speculative neighbor may be unbounded. Only reuse a transition
+    # after the sequential pass confirms its exact input.
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for begin in range(0, len(caps), chunk):
+            end = min(begin + chunk, len(caps))
+            columns = slice(offsets[begin], offsets[end])
+            values = np.repeat(caps[begin:end], lengths[begin:end])
+            if forward:
+                limits = _forward_limits(a[columns], b[columns], values, None)
+            else:
+                limits = (1.0 - b[columns] * values) / a[columns]
+            # reduceat treats repeated offsets as singletons. Empty rows
+            # impose no bound, so leave them at infinity.
+            present = begin + np.flatnonzero(lengths[begin:end])
+            starts = offsets[present] - offsets[begin]
+            result[present] = np.minimum.reduceat(limits, starts)
+            del limits
+    return result
+
+
 def _controllable_bounds(
     a: np.ndarray, b: np.ndarray, projected: np.ndarray, end_x: float
 ) -> tuple[np.ndarray | None, np.ndarray]:
@@ -258,15 +300,23 @@ def _controllable_bounds(
     caps = np.divide(1.0, fixed, out=np.full_like(fixed, np.inf), where=fixed > 0.0)
     np.minimum(caps, projected[:prefix], out=caps)
     back_a, back_b, offsets = _pack_constraints(a, b, (a > 0.0) & (b < 0.0))
+    # Compute the transitions from the local caps in one pass. Whenever
+    # the actual successor differs, redo that row with the exact value.
+    upper[:prefix] = caps
+    bounds = _limits_at_caps(
+        back_a, back_b, offsets, upper[1 : prefix + 1], forward=False
+    )
+    np.minimum(caps, bounds, out=upper[:prefix])
     for index in range(prefix - 1, -1, -1):
-        begin, end = offsets[index], offsets[index + 1]
-        cap = caps[index]
-        if begin < end:
-            bounds = (1.0 - back_b[begin:end] * upper[index + 1]) / back_a[begin:end]
-            cap = min(cap, float(bounds.min()))
-        if not isfinite(cap) or cap < 0.0:
+        if index + 1 < prefix and upper[index + 1] != caps[index + 1]:
+            begin, end = offsets[index], offsets[index + 1]
+            if begin < end:
+                limits = (1.0 - back_b[begin:end] * upper[index + 1]) / back_a[
+                    begin:end
+                ]
+                upper[index] = min(caps[index], float(limits.min()))
+        if not isfinite(upper[index]) or upper[index] < 0.0:
             raise ValueError(f"path is infeasible near gridpoint {index}")
-        upper[index] = cap
     return lower, upper
 
 
@@ -1504,32 +1554,39 @@ class ToppraTrajectory:
         max_stop_a = np.where(positive, a, 0.0).max(axis=1, initial=0.0)
         forward_a, forward_b, offsets = _pack_constraints(a, b, positive)
         del positive
+        # Evaluate all transitions from the backward envelope together.
+        # A step starting below it, or near a projected stop, uses the
+        # same calculation with the actual speed in the greedy pass.
+        from_upper = _limits_at_caps(
+            forward_a, forward_b, offsets, upper[:-1], forward=True
+        )
         x = np.empty_like(upper)
         x[0] = start_x
-        rounding_eps = 8.0 * np.finfo(float).eps
+        at_upper = start_x == upper[0]
+        stop_threshold = 1.0 - 8.0 * np.finfo(float).eps
         for index in range(len(a)):
             hi = upper[index + 1]
             lo = 0.0 if lower is None else lower[index + 1]
-            begin, end = offsets[index], offsets[index + 1]
-            aa, bb = forward_a[begin:end], forward_b[begin:end]
-            product = aa * x[index]
-            # Apply rounding before division so a tiny coefficient cannot
-            # amplify a dimensionless residual at a projected boundary.
-            rounding = rounding_eps * np.maximum(1.0, np.abs(product))
-            residual = 1.0 - product
-            rhs = residual + rounding
-            # Only a positive b can force an upper bound of zero. If even
-            # its largest a*x falls short of one, no stop mask is needed.
-            if lo == 0.0 and max_stop_a[index] * x[index] >= 1.0 - rounding_eps:
-                stop = (np.abs(residual) <= rounding) & (np.abs(bb) * hi > rounding)
-                rhs[stop] = 0.0
-            reachable = min(hi, float((rhs / bb).min(initial=np.inf)))
+            stop = lo == 0.0 and max_stop_a[index] * x[index] >= stop_threshold
+            if at_upper and not stop:
+                reachable = min(hi, from_upper[index])
+            else:
+                columns = slice(offsets[index], offsets[index + 1])
+                limits = _forward_limits(
+                    forward_a[columns],
+                    forward_b[columns],
+                    x[index],
+                    hi if stop else None,
+                )
+                reachable = min(hi, float(limits.min(initial=np.inf)))
             x[index + 1] = max(lo, reachable)
+            at_upper = x[index + 1] == hi
             if lower is not None:
                 # The backward cap is consumed. Keep the unclamped maximum
                 # for the remaining feasibility checks in the same buffer.
                 upper[index + 1] = reachable
         if lower is not None:
+            del forward_a, forward_b
             _check_forward_bounds(a, b, x[:-1], lower[1:], upper[1:])
         return x
 
