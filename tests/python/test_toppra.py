@@ -360,6 +360,31 @@ def test_toppra_aligned_grid_has_no_roundoff_subdivisions(grid_size, duration):
     assert len(trajectory.result.gridpoints) == grid_size
 
 
+@pytest.mark.parametrize("grid_size", [2, 37, 129, 503])
+def test_default_grid_matches_individual_segment_subdivisions(grid_size):
+    # Dyadic knots make the exact subdivision counts independent of any
+    # near-integer tolerance at the segment boundaries.
+    knots = np.r_[0.0, np.cumsum(np.tile([1.0, 2.0, 3.0, 10.0], 8))] / 128.0
+    trajectory = ToppraTrajectory(
+        knots[:, None], [1.0], [2.0], grid_size=np.int64(grid_size)
+    )
+    counts = np.ceil(np.diff(knots) * (grid_size - 1)).astype(int)
+    expected = np.concatenate(
+        [
+            np.linspace(start, end, count, endpoint=False)
+            for start, end, count in zip(knots[:-1], knots[1:], counts)
+        ]
+        + [knots[-1:]]
+    )
+    np.testing.assert_array_equal(trajectory.result.gridpoints, expected)
+
+
+def test_grid_size_cannot_overflow_into_a_coarse_grid():
+    # Far outside the addressable array range, including on 64-bit builds.
+    with np.errstate(all="raise"), pytest.raises(ValueError, match="grid_size"):
+        ToppraTrajectory([[0.0], [0.5], [1.0]], [1.0], [2.0], grid_size=1 << 80)
+
+
 @pytest.mark.parametrize("grid_size", [-10, 0, 1])
 def test_toppra_rejects_too_small_grid_even_with_many_waypoints(grid_size):
     with pytest.raises(ValueError, match="grid_size"):

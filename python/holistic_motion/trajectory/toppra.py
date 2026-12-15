@@ -190,6 +190,45 @@ class _NaturalCubicPath:
         return index, delta
 
 
+def _default_grid(knots: np.ndarray, grid_size: int) -> np.ndarray:
+    """Subdivide each segment, preserving spline knots exactly."""
+
+    if not isinstance(grid_size, Integral) or isinstance(grid_size, bool):
+        raise TypeError("grid_size must be an integer")
+    grid_size = int(grid_size)
+    if grid_size < 2:
+        raise ValueError("grid_size must be at least two")
+    if grid_size > np.iinfo(np.intp).max // knots.itemsize:
+        raise ValueError("grid_size is too large for a NumPy array")
+    if knots.size == 2:
+        return np.linspace(0.0, 1.0, grid_size)
+
+    # Merging a uniform grid with nearly identical spline knots can create
+    # intervals whose arrival times are indistinguishable.
+    widths = np.diff(knots)
+    requested = widths * (grid_size - 1)
+    nearest = np.rint(requested)
+    requested = np.where(
+        np.abs(requested - nearest)
+        <= 64.0 * np.finfo(float).eps * np.maximum(1.0, requested),
+        nearest,
+        requested,
+    )
+    counts = np.maximum(1, np.ceil(requested).astype(np.intp))
+    if counts.max() == 1:
+        return knots
+
+    # Reproduce linspace(..., endpoint=False) on all segments together.
+    # Reset the index at every knot and multiply by that segment's step.
+    ends = np.cumsum(counts)
+    grid = np.arange(ends[-1] + 1, dtype=float)
+    grid[:-1] -= np.repeat(ends - counts, counts)
+    grid[:-1] *= np.repeat(widths / counts, counts)
+    grid[:-1] += np.repeat(knots[:-1], counts)
+    grid[-1] = knots[-1]
+    return grid
+
+
 def _positive_vector(value: Sequence[float], dof: int, name: str) -> np.ndarray:
     result = real_array(value, name=name, copy=True).reshape(-1)
     if result.shape != (dof,) or not np.isfinite(result).all():
@@ -776,31 +815,7 @@ class ToppraTrajectory:
         self._path_model = _NaturalCubicPath(waypoint_s, points)
 
         if gridpoints is None:
-            if not isinstance(grid_size, Integral) or isinstance(grid_size, bool):
-                raise TypeError("grid_size must be an integer")
-            if grid_size < 2:
-                raise ValueError("grid_size must be at least two")
-            # Subdivide each spline segment instead of merging two grids:
-            # nominally equal knots can otherwise differ by a few ulps and
-            # create intervals whose arrival times cannot be represented.
-            requested = np.diff(waypoint_s) * (int(grid_size) - 1)
-            nearest = np.rint(requested)
-            requested = np.where(
-                np.abs(requested - nearest)
-                <= 64.0 * np.finfo(float).eps * np.maximum(1.0, requested),
-                nearest,
-                requested,
-            )
-            subdivisions = np.maximum(1, np.ceil(requested).astype(int))
-            grid = np.concatenate(
-                [
-                    np.linspace(left, right, int(count), endpoint=False)
-                    for left, right, count in zip(
-                        waypoint_s[:-1], waypoint_s[1:], subdivisions
-                    )
-                ]
-                + [waypoint_s[-1:]]
-            )
+            grid = _default_grid(waypoint_s, grid_size)
         else:
             grid = real_array(gridpoints, name="gridpoints").reshape(-1)
             if (
