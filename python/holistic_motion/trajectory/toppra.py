@@ -408,14 +408,25 @@ def _pair_projection_caps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     if not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError("path speed constraints must be finite")
     count = (a.shape[1] - 2) // 2
-    # At most 128 x 128 pairs per block, even for a single wide interval.
-    width = 128
-    target = width**2
+    if count == 0:
+        return np.full(a.shape[0], np.inf)
+    # Balance the strip blocks so a single trailing column does not force
+    # an extra small rectangle for every interval. Each side is at most 128.
+    max_width = 128
+    target = max_width**2
+    blocks = (count + max_width - 1) // max_width
+    width = (count + blocks - 1) // blocks
     result = np.full(a.shape[0], np.inf, dtype=b.dtype)
+    left, right = np.triu_indices(width, k=1)
     for start in range(0, count - 1, width):
         stop = min(start + width, count)
-        left, right = np.triu_indices(stop - start, k=1)
-        chunk = max(1, min(4096, target // (left.size + count)))
+        size = stop - start
+        if size < width:
+            left, right = np.triu_indices(size, k=1)
+        # Diagonal gathers and rectangular products use scratch in turn.
+        # Allow for np.take making a contiguous copy of the input slice.
+        largest = max(left.size + size, size * min(width, count - stop))
+        chunk = min(4096, target // largest)
         for offset in range(0, a.shape[0], chunk):
             rows = slice(offset, offset + chunk)
             aa, bb = a[rows, start:stop], b[rows, start:stop]

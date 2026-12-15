@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 from holistic_motion.trajectory import ToppraTrajectory
+from holistic_motion.trajectory.toppra import _projection_caps
 from toppra_reference import solve_intervals
 
 
@@ -97,8 +98,6 @@ def test_moving_boundary_matches_full_solve_at_the_rest_threshold(end_speed):
 def test_moving_boundary_checks_forward_feasibility_on_the_rest_prefix():
     # x + y <= 1 permits rest at the first two nodes. The start passes the
     # initial relative tolerance, but no nonnegative y can follow it.
-    from holistic_motion.trajectory.toppra import _projection_caps
-
     a = np.array([[1.0, -1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
     b = np.array([[1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]])
     projected = _projection_caps(a, b)
@@ -110,8 +109,6 @@ def test_moving_boundary_checks_forward_feasibility_on_the_rest_prefix():
 def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
     # The small negative y coefficient magnifies a tolerable discrepancy in x.
     # A greedy upper-bound step alone would accept the prescribed end speed.
-    from holistic_motion.trajectory.toppra import _projection_caps
-
     a = np.array([[1.0, -1.0, 0.5, 0.0]])
     b = np.array([[-1e-4, 1e-4, 0.0, 0.5]])
     projected = _projection_caps(a, b)
@@ -128,8 +125,6 @@ def test_moving_boundary_checks_lower_bounds_before_clamping_the_step():
 def test_packed_transitions_match_sequential_bounds_across_chunks(pattern, end_x):
     # Use enough rows to span several batches. Positive and negative halves
     # encode |change in squared speed| <= 1 / coefficient.
-    from holistic_motion.trajectory.toppra import _projection_caps
-
     count, width = 529, 33
     generator = np.random.default_rng(3803)
     coefficients = generator.uniform(0.1, 1.0, (count, width))

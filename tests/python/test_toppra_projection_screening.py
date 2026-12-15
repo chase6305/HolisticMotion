@@ -132,6 +132,13 @@ def test_complete_projection_keeps_minima_across_strip_blocks(count, dtype):
     assert actual.tobytes() == expected.tobytes()
 
 
+def test_velocity_only_projection_has_no_coupled_bound():
+    # Independent velocity caps can restrict each node but create no pair.
+    aa = np.empty((3, 0))
+    a, b = _half_planes(aa, aa, np.ones((3, 1)))
+    np.testing.assert_array_equal(toppra._projection_caps(a, b), np.full(3, np.inf))
+
+
 def test_wide_projection_bounds_complete_pair_storage(monkeypatch):
     # Outside the screening range every pair must be visited. Guard the
     # index request before NumPy can allocate a full quadratic table.
