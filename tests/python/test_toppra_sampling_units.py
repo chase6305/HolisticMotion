@@ -208,3 +208,91 @@ def test_slow_final_interval_preserves_earlier_samples_on_a_curved_path():
     assert q / 1e200 == pytest.approx(position, rel=2e-14)
     assert dq / 1e40 == pytest.approx(0.5 * slope, rel=2e-14)
     assert ddq / 1e-120 == pytest.approx(0.25 * curvature + 4.5 * slope, rel=2e-14)
+
+
+@pytest.mark.parametrize(
+    "length, count", [(1.0, 3), (1.0, 33), (2.0, 33), (1e140, 33), (1e307, 33)]
+)
+def test_signed_acceleration_at_the_largest_finite_limit(length, count):
+    # Accelerate to the midpoint, then brake. The exact joint acceleration
+    # is the signed limit even if restoring time units rounds it to infinity.
+    largest = np.finfo(float).max
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            [[0.0], [-length]], [largest], [largest], grid_size=count
+        )
+        result = trajectory.result
+        q, dq, ddq = trajectory.sample(result.times)
+    rate = np.sqrt(largest / length)
+    assert result.duration * rate == pytest.approx(2.0, rel=1e-14)
+    assert np.isfinite([q, dq, ddq]).all()
+    np.testing.assert_allclose(
+        result.path_speeds / rate,
+        np.sqrt(2.0 * np.minimum(result.gridpoints, 1.0 - result.gridpoints)),
+        rtol=1e-14,
+    )
+    sign = np.where(result.gridpoints < 0.5, -1.0, 1.0)
+    np.testing.assert_allclose(ddq[:, 0] / largest, sign, rtol=1e-14)
+    np.testing.assert_allclose(
+        result.path_accelerations / (largest / length), -sign[:-1], rtol=1e-14
+    )
+
+
+@pytest.mark.parametrize("length, count", [(4.0, 3), (1e306, 5)])
+def test_sparse_curve_with_tiny_motion_and_largest_acceleration(length, count):
+    largest = np.finfo(float).max
+    rate = np.sqrt(largest / length)
+    curve = np.array([[0.0, 0.0], [0.4, 0.1], [1.0, 0.0]])
+    reference = ToppraTrajectory(curve, [rate] * 2, [1.0] * 2, grid_size=count)
+    points = np.zeros((3, 12))
+    points[:, [4, 7]] = curve * length
+    points[:, 2] = [0.0, 1e-317, 2e-317]
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            points, [largest] * 12, [largest] * 12, grid_size=count
+        )
+        q, dq, ddq = trajectory.sample(trajectory.result.times)
+    assert np.isfinite([q, dq, ddq]).all()
+    assert trajectory.duration * rate == pytest.approx(reference.duration, rel=1e-13)
+    expected = reference.sample(reference.result.times)
+    for actual, target, unit in zip(
+        (q, dq, ddq), expected, (length, length * rate, largest)
+    ):
+        np.testing.assert_allclose(
+            actual[:, [4, 7]] / unit, target, rtol=1e-12, atol=1e-13
+        )
+
+
+def test_largest_velocity_uses_the_prescribed_speed_with_boundary_rounding():
+    largest = np.finfo(float).max
+    # The next float lies within the boundary feasibility tolerance, but
+    # its product with the physical slope is just outside the float range.
+    speed = np.nextafter(2.0, np.inf)
+    with np.errstate(all="raise"):
+        trajectory = ToppraTrajectory(
+            [[0.0], [-0.5 * largest]],
+            [largest],
+            [largest],
+            start_path_velocity=speed,
+            end_path_velocity=speed,
+            grid_size=33,
+        )
+        _, velocity, _ = trajectory.sample([0.0, trajectory.duration])
+    np.testing.assert_array_equal(trajectory.result.path_speeds[[0, -1]], speed)
+    np.testing.assert_array_equal(velocity, -largest)
+
+
+@pytest.mark.parametrize("length, speed", [(0.75, 0.0), (1.0, 1e154)])
+def test_actual_overflow_of_path_acceleration_or_squared_speed_is_rejected(
+    length, speed
+):
+    largest = np.finfo(float).max
+    with np.errstate(all="raise"), pytest.raises(ValueError, match="finite"):
+        ToppraTrajectory(
+            [[0.0], [length]],
+            [largest],
+            [largest],
+            grid_size=3,
+            start_path_velocity=speed,
+            end_path_velocity=speed,
+        )
