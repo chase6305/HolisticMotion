@@ -1157,7 +1157,7 @@ class ToppraTrajectory:
                     )
             return np.min(ratios, axis=1) ** 2
 
-    def _bernstein_controls(self, q_s, q_ss, ds):
+    def _bernstein_controls(self, q_s, q_ss, ds, *, acceleration_out=None):
         # All spline knots are in the grid. On each interval q_s is quadratic
         # and q_ss is linear. A straight path has one constant derivative and
         # zero curvature, so all three acceleration strips coincide.
@@ -1167,16 +1167,20 @@ class ToppraTrajectory:
         # The three control buffers are owned by the solver and can be
         # normalized and reshaped in place after the speed unit is known.
         derivative = np.empty((len(ds), 3, q_s.shape[1]))
-        second_x = np.empty_like(derivative)
-        second_y = np.empty_like(derivative)
+        if acceleration_out is None:
+            second_x = np.empty_like(derivative)
+            second_y = np.empty_like(derivative)
+        else:
+            second_x, second_y = acceleration_out
         derivative[:, 0] = q_s[:-1]
-        derivative[:, 1] = q_s[:-1] + (0.5 * ds) * q_ss[:-1]
+        np.multiply(0.5 * ds, q_ss[:-1], out=derivative[:, 1])
+        derivative[:, 1] += q_s[:-1]
         derivative[:, 2] = q_s[1:]
         second_x[:, 0] = q_ss[:-1]
-        second_x[:, 1] = 0.5 * q_ss[1:]
+        np.multiply(0.5, q_ss[1:], out=second_x[:, 1])
         second_x[:, 2] = 0.0
         second_y[:, 0] = 0.0
-        second_y[:, 1] = 0.5 * q_ss[:-1]
+        np.multiply(0.5, q_ss[:-1], out=second_y[:, 1])
         second_y[:, 2] = q_ss[1:]
         return derivative, second_x, second_y
 
@@ -1231,6 +1235,51 @@ class ToppraTrajectory:
             np.max(coefficients, axis=-1, keepdims=True, out=result[rows])
         return result
 
+    def _unscaled_curve_constraints(self, q_s, q_ss, ds, velocity, acceleration):
+        """Stream controls when bounds prove the speed unit will stay at one."""
+        # The largest first derivative at a node bounds the velocity
+        # scale from below. Since ds <= 1, bounding the middle control
+        # by |q_s| + |q_ss| / 2 covers all three controls. The narrowest
+        # interval then gives an upper bound on the acceleration terms.
+        first = max(float(q_s.max()), -float(q_s.min()))
+        second = max(float(q_ss.max()), -float(q_ss.min()))
+        slope_bound = first + 0.5 * second
+        acceleration_bound = second + slope_bound / (2.0 * float(ds.min()))
+        acceleration_scale = float(np.sqrt(acceleration_bound)) / float(
+            np.sqrt(acceleration.min())
+        )
+        if (
+            first / float(velocity.max()) < 1e-60
+            or slope_bound / float(velocity.min()) > 1e60
+            or acceleration_scale > 1e60
+        ):
+            return None
+        self._normalized_acceleration_constraints = False
+        count, width = len(ds), q_s.shape[1]
+        a = np.empty((count, 3, width))
+        b = np.empty_like(a)
+        inverse_cap = np.empty(count)
+        # Only the two acceleration matrices survive each block. Budget
+        # both the derivative and its width-scaled copy as scratch.
+        for rows in _interval_blocks(count, 2 * width):
+            nodes = slice(rows.start, rows.stop + 1)
+            derivative, left, right = self._bernstein_controls(
+                q_s[nodes], q_ss[nodes], ds[rows], acceleration_out=(a[rows], b[rows])
+            )
+            common = derivative / (2.0 * ds[rows, None])
+            left -= common
+            right += common
+            del common
+            left /= acceleration
+            right /= acceleration
+            derivative /= velocity
+            inverse_cap[rows] = self._inverse_velocity_caps(derivative)
+            self._orient_strips(left, right, derivative)
+            del derivative
+        inverse_cap[inverse_cap <= _MIN_INVERSE_CAP] = 0.0
+        caps = self._boundary_velocity_caps(q_s, velocity)
+        return a.reshape(count, -1), b.reshape(count, -1), inverse_cap, caps
+
     def _interval_coefficients(
         self, q_s: np.ndarray, q_ss: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1244,6 +1293,18 @@ class ToppraTrajectory:
         max_velocity = self.max_velocity[axes]
         max_acceleration = self.max_acceleration[axes]
         ds = np.diff(self._grid)[:, None]
+        # Keep the original choice of units, including stationary limits.
+        unit_scale = max(
+            float(np.max(self.max_velocity)),
+            float(np.sqrt(np.max(self.max_acceleration))),
+        )
+        ordinary_units = 1e-60 <= unit_scale <= 1e60
+        if not linear and ordinary_units:
+            direct = self._unscaled_curve_constraints(
+                q_s, q_ss, ds, max_velocity, max_acceleration
+            )
+            if direct is not None:
+                return direct
         with np.errstate(over="ignore", invalid="ignore"):
             # A conservative control value can overflow even when the
             # physical derivative stays finite. Keep the range-safe fallback.
@@ -1288,11 +1349,6 @@ class ToppraTrajectory:
             ):
                 del derivative, acceleration_x, acceleration_y
                 return self._range_safe_interval_coefficients(ds)
-        # Keep the original choice of units, including stationary limits.
-        unit_scale = max(
-            float(np.max(self.max_velocity)),
-            float(np.sqrt(np.max(self.max_acceleration))),
-        )
         with np.errstate(over="ignore", under="ignore"):
             # Positive, joint-specific limits preserve the maximum over the
             # grid. Reduce each joint before the divisions and square roots.
@@ -1308,12 +1364,7 @@ class ToppraTrajectory:
         inverse_speed_scale = max(velocity_scale, acceleration_scale)
         solver_velocity = max_velocity
         solver_acceleration = max_acceleration
-        if (
-            unit_scale < 1e-60
-            or unit_scale > 1e60
-            or inverse_speed_scale < 1e-60
-            or inverse_speed_scale > 1e60
-        ):
+        if not ordinary_units or not 1e-60 <= inverse_speed_scale <= 1e60:
             # A change of speed units keeps elimination products near one.
             # Normalize limits before division rather than rescaling already
             # overflowing/underflowing half-plane coefficients.
@@ -1475,14 +1526,16 @@ class ToppraTrajectory:
     def _inverse_velocity_caps(normalized_velocity: np.ndarray) -> np.ndarray:
         if normalized_velocity.shape[1] == 1:
             return np.max(normalized_velocity[:, 0] ** 2, axis=1)
-        p0, p1, p2 = np.moveaxis(normalized_velocity, 1, 0)
-        maximum = np.maximum(np.abs(p0), np.abs(p2)).max(axis=1)
+        p0, p1, p2 = normalized_velocity.swapaxes(0, 1)
+        peak = np.abs(p0)
+        np.maximum(peak, np.abs(p2), out=peak)
+        maximum = peak.max(axis=1)
+        del peak
         quadratic = p0 - 2.0 * p1 + p2
         # A nonrepresentable extremum parameter is outside this interval.
+        # A zero quadratic coefficient already leaves zero in the output.
         with np.errstate(over="ignore"):
-            ratio = np.divide(
-                p0 - p1, quadratic, out=np.zeros_like(p0), where=quadratic != 0.0
-            )
+            ratio = np.divide(p0 - p1, quadratic, out=quadratic, where=quadratic != 0.0)
         del quadratic
         # Only stationary points strictly inside an interval can improve
         # its endpoint bound. Multiple joints may contribute to the same row.
@@ -1524,12 +1577,16 @@ class ToppraTrajectory:
             return a, b, inverse_cap
         # The velocity controls are no longer needed. Reuse their storage
         # for the sign change instead of allocating another strip matrix.
-        signs = normalized_velocity.reshape(count, -1)
-        np.copysign(1.0, b, out=signs)
-        a *= signs
+        self._orient_strips(a, b, normalized_velocity.reshape(count, -1))
+        return a, b, inverse_cap
+
+    @staticmethod
+    def _orient_strips(a, b, scratch):
+        """Orient each strip toward positive b, or positive a if b is zero."""
+        np.copysign(1.0, b, out=scratch)
+        a *= scratch
         np.abs(a, where=b == 0.0, out=a)
         np.abs(b, out=b)
-        return a, b, inverse_cap
 
     def _compute(
         self,

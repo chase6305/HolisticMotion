@@ -77,9 +77,9 @@ def test_only_moving_joints_enter_interval_controls(
     widths = []
     original = ToppraTrajectory._bernstein_controls
 
-    def observe(trajectory, first, second, ds):
+    def observe(trajectory, first, second, ds, **kwargs):
         widths.append((first.shape[1], second.shape[1]))
-        return original(trajectory, first, second, ds)
+        return original(trajectory, first, second, ds, **kwargs)
 
     monkeypatch.setattr(ToppraTrajectory, "_bernstein_controls", observe)
     points = np.full((count, 32), 0.125)

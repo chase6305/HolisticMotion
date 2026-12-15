@@ -181,3 +181,40 @@ def test_nonbinding_acceleration_ratios_may_exceed_float_range(
         expected = reference.sample(fractions * reference.duration)
         for value, target in zip((q / coordinate, dq, ddq * coordinate), expected):
             np.testing.assert_allclose(value, target, rtol=2e-10, atol=1e-11)
+
+
+@pytest.mark.parametrize("velocity,acceleration", [(1e-160, 1.0), (1.0, 1e-280)])
+def test_one_tight_limit_requires_a_change_of_speed_units(velocity, acceleration):
+    points = [[0.0, 0.0], [0.5, 0.125], [1.0, 0.0]]
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        trajectory = ToppraTrajectory(
+            points, [velocity, 1.0], [acceleration, 1.0], grid_size=129
+        )
+        _, dq, ddq = trajectory.sample(np.linspace(0.0, trajectory.duration, 655))
+        peak = np.max(np.abs(dq[:, 0])) / velocity
+        peak_acceleration = np.max(np.abs(ddq[:, 0])) / acceleration
+    assert max(peak, peak_acceleration) == pytest.approx(1.0, rel=1e-10)
+
+
+def test_blocked_controls_match_the_full_grid_on_a_nonuniform_curve(monkeypatch):
+    rng = np.random.default_rng(1823)
+    points = rng.normal(size=(12, 17)).cumsum(axis=0)
+    limits = rng.uniform(0.5, 2.0, size=(2, 17))
+    grid = np.linspace(0.0, 1.0, 1009) ** 1.25
+    original = ToppraTrajectory._bernstein_controls
+    lengths = []
+
+    def observe(trajectory, first, second, ds, **kwargs):
+        lengths.append(len(ds))
+        return original(trajectory, first, second, ds, **kwargs)
+
+    monkeypatch.setattr(ToppraTrajectory, "_bernstein_controls", observe)
+    blocked = ToppraTrajectory(points, *limits, gridpoints=grid).result
+    assert len(lengths) > 1 and sum(lengths) == len(blocked.times) - 1
+
+    monkeypatch.setattr(
+        ToppraTrajectory, "_unscaled_curve_constraints", lambda *args: None
+    )
+    full = ToppraTrajectory(points, *limits, gridpoints=grid).result
+    for key in ("gridpoints", "times", "path_speeds", "path_accelerations"):
+        np.testing.assert_array_equal(getattr(blocked, key), getattr(full, key))
