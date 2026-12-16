@@ -307,9 +307,7 @@ class _NaturalCubicPath:
                 with np.errstate(under="ignore"):
                     correction *= self._coefficient_scale
             position = a + correction
-            twice_c = 2.0 * c
-            first = b + delta * (twice_c + (3.0 * delta) * d)
-            second = twice_c + (6.0 * delta) * d
+            first, second = self._row_derivatives(delta, b, c, d)
             return position, first, second
         index, delta = self._segments(value)
         # Gather the cubic and quadratic coefficients first. Expand the
@@ -348,6 +346,13 @@ class _NaturalCubicPath:
         a = self.a.take(index, axis=0, mode="clip", out=position)
         a += correction
         return a, first, d
+
+    @staticmethod
+    def _row_derivatives(delta, b, c, d):
+        twice_c = 2.0 * c
+        first = b + delta * (twice_c + (3.0 * delta) * d)
+        second = twice_c + (6.0 * delta) * d
+        return first, second
 
     def _segments(self, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         query = np.asarray(value, dtype=float).reshape(-1)
@@ -2579,6 +2584,10 @@ class ToppraTrajectory:
             rows, terminal = candidates[interior], candidates[~interior]
             if not rows.size:
                 return node, terminal, None
+            # One interior query near the end needs only scalar timing
+            # arithmetic. Keep array operations for underflow diagnostics.
+            if rows.size == 1 and np.geterr()["under"] == "ignore":
+                rows = int(rows[0])
             near = elapsed[rows]
 
         # Use the closer endpoint on the last timing interval. Earlier
@@ -2587,6 +2596,9 @@ class ToppraTrajectory:
         if single:
             if reverse:
                 node = last
+        elif isinstance(rows, int):
+            if reverse:
+                node[rows] = last
         else:
             node[rows[reverse]] = last
             # The indices from nonzero are sorted and unique. Use views
@@ -2648,17 +2660,25 @@ class ToppraTrajectory:
             right = self._grid[interval + 1] - 1.0
             # Evaluate the spline at s = 1 and shift its polynomial
             # directly by the offset without rounding 1 + offset.
-            if single:
+            if single or isinstance(rows, int):
                 offset = min(max(offset, left), right)
-                speed = max(speed + change, 0.0)
-                return 1.0, speed, accel, terminal, slow, (rows, offset)
-            offset.clip(left, right, out=offset)
-            tail = rows, offset[:, None]
+                if single:
+                    speed = max(speed + change, 0.0)
+                    return None, speed, accel, terminal, slow, (rows, offset)
+                # Keep the row dimension when updating joint derivatives.
+                tail = slice(rows, rows + 1), offset
+            else:
+                offset.clip(left, right, out=offset)
+                tail = rows, offset[:, None]
             if one_node:
                 # No absolute path coordinates are needed. Shift each
                 # sample from the same endpoint by its own offset.
                 speed = np.maximum(0.0, speed + change)[:, None]
-                return None, speed, np.full(speed.shape, accel), terminal, slow, tail
+                # A spline has one tangent per sample, but a line needs
+                # the time dimension from its acceleration column.
+                if self.waypoints.shape[0] == 2:
+                    accel = np.full(speed.shape, accel)
+                return None, speed, accel, terminal, slow, tail
             speed[rows] += change
             elapsed[rows] = 0.0
         if self._grid[1] <= _GRID_ROUNDOFF:
@@ -2705,37 +2725,38 @@ class ToppraTrajectory:
             # Preserve the signed zeros from adding the zero curvature
             # terms of the general spline.
             slope = slope + 0.0
-            if s is None:
-                if q is None:
-                    q = np.empty((query.size, self.dof))
-            else:
+            if s is not None:
                 q = np.multiply(s, slope, out=q)
                 if coordinate_scale is not None:
                     with np.errstate(under="ignore"):
                         q *= coordinate_scale
                 q += self.waypoints[0]
             if tail is not None:
-                self._shift_from_end(tail, q, slope)
+                rows, offset = tail
+                with np.errstate(under="ignore"):
+                    delta = offset * slope
+                    if coordinate_scale is not None:
+                        delta *= coordinate_scale
+                if s is None:
+                    q = np.add(self.waypoints[-1], delta, out=delta if q is None else q)
+                else:
+                    q[rows] = self.waypoints[-1] + delta
+                del delta
             velocity = np.multiply(slope, speed, out=velocity)
             acceleration = np.multiply(slope, accel, out=acceleration)
             acceleration += 0.0
         else:
-            if s is None:
-                _, tangent, curvature = self._path_model._evaluate(1.0)
-                shape = (query.size, tangent.shape[1])
-                if q is None:
-                    q, acceleration = np.empty(shape), np.empty(shape)
-                first = np.empty(shape)
-                first[:] = tangent
-                acceleration[:] = curvature
-            else:
+            first = None
+            if s is not None:
                 # The velocity output is scratch during evaluation. The
                 # returned first derivative can be reused for acceleration.
                 q, first, acceleration = self._path_model._evaluate(
                     s, position=q, second=acceleration, scratch=velocity
                 )
             if tail is not None:
-                self._shift_from_end(tail, q, first, acceleration)
+                q, first, acceleration = self._shift_from_end(
+                    tail, q, first, acceleration
+                )
             # A short spline interval can overflow the acceleration strips
             # even with unscaled spline coefficients. In that case q_s * u
             # can overflow in solver units, while u alone can round to zero
@@ -2798,29 +2819,36 @@ class ToppraTrajectory:
             q[terminal] = self.waypoints[-1]
         return q, velocity, acceleration
 
-    def _shift_from_end(self, tail, q, first, second=None):
-        """Shift the final line or cubic from s = 1 by a small negative offset."""
+    def _shift_from_end(self, tail, q, first, second):
+        """Shift the final cubic from s = 1 by a small negative offset."""
         rows, offset = tail
         model = self._path_model
-        scale = model._coefficient_scale
-        with np.errstate(under="ignore"):
-            if second is None:
-                delta = offset * first
-            else:
-                # The endpoint derivatives and cubic coefficient determine
-                # the whole last segment in the same units as _evaluate.
-                d = model.d if scale is None else model._normalized_coefficients[2]
-                slope, curvature = first[rows], second[rows]
-                cubic = offset * d[-1:]
-                delta = offset * (slope + offset * (0.5 * curvature + cubic))
-                first[rows] = slope + offset * (curvature + 3.0 * cubic)
-                second[rows] = curvature + 6.0 * cubic
-            if scale is not None:
-                delta *= scale
+        b, c, d = model._normalized_coefficients or (model.b, model.c, model.d)
         end = self.waypoints[-1]
         if self._sparse_spline:
             end = end[self._moving_axes]
+        if first is None:
+            # All samples use the final cubic. Evaluate its derivatives
+            # once and broadcast them directly in the Taylor expansion.
+            slope, curvature = model._row_derivatives(
+                1.0 - model.grid[-2], b[-1:], c[-1:], d[-1:]
+            )
+        else:
+            slope, curvature = first[rows], second[rows]
+        with np.errstate(under="ignore"):
+            cubic = offset * d[-1:]
+            delta = offset * (slope + offset * (0.5 * curvature + cubic))
+            if model._coefficient_scale is not None:
+                delta *= model._coefficient_scale
+            tangent = slope + offset * (curvature + 3.0 * cubic)
+            if first is None:
+                second = np.add(curvature, 6.0 * cubic, out=second)
+                q = np.add(end, delta, out=delta if q is None else q)
+                return q, tangent, second
+            first[rows] = tangent
+            second[rows] = curvature + 6.0 * cubic
         q[rows] = end + delta
+        return q, first, second
 
     def _apply_sample_units(self, velocity, acceleration):
         """Restore physical derivatives in place after applying the time law."""

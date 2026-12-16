@@ -197,3 +197,34 @@ def test_clustered_end_samples_match_across_row_layouts(dof, scale):
         assert batch[1:-1].tobytes() == expected.tobytes()
         assert scattered[order][::2].tobytes() == expected.tobytes()
         assert scattered[order][1::2].tobytes() == batch[edges].tobytes()
+
+
+@pytest.mark.parametrize(
+    "count,dof,scale", [(2, 3, 1.0), (5, 3, 1.0), (5, 3, 1e200), (5, 16, 1e200)]
+)
+def test_terminal_block_matches_mixed_queries_across_output_slices(count, dof, scale):
+    points = np.full((count, dof), -0.0)
+    s = np.linspace(0.0, 1.0, count)
+    points[:, 0], points[:, -1] = s, 0.2 * np.sin(5 * s)
+    trajectory = ToppraTrajectory(
+        points * scale,
+        np.full(dof, scale),
+        np.full(dof, 2 * scale),
+        end_path_velocity=0.01,
+    )
+    last, end = trajectory.result.times[-2:]
+    near = np.array([end - (end - last) * 1e-7, np.nextafter(end, 0.0), end])
+    # Interleave earlier times to evaluate the final cubic in a mixed block.
+    mixed = trajectory.sample(np.column_stack((near, np.zeros(3))).ravel())
+    expected = [value[::2] for value in mixed]
+    # Cross a block boundary and leave a short final slice.
+    indices = np.arange((1 << 16) // (dof + 3) + 3) % len(near)
+    batch = trajectory.sample(near[indices])
+    for result, reference in zip(batch, expected):
+        assert result.shape == (indices.size, dof)
+        assert result.tobytes() == reference[indices].tobytes()
+    for index, time in enumerate(near[:2]):
+        single = trajectory.sample([time])
+        one_near = trajectory.sample([0.0, time, end])
+        for scalar, row, reference in zip(single, one_near, expected):
+            assert scalar.tobytes() == row[1].tobytes() == reference[index].tobytes()
