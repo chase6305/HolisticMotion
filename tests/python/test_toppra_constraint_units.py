@@ -7,6 +7,72 @@ import pytest
 from holistic_motion.trajectory import ToppraTrajectory
 
 
+@pytest.mark.parametrize("velocity", [1.0, np.finfo(float).max])
+def test_smallest_moving_joint_can_still_limit_a_line(velocity):
+    # Dividing the second slope by twice the interval width rounds it
+    # to zero. Its acceleration limit still requires |u| <= 1.
+    smallest = np.nextafter(0.0, 1.0)
+    path = ([[0.0, 0.0], [1.0, smallest]], [20.0, velocity], [20.0, smallest])
+    with np.errstate(all="raise"):
+        with pytest.raises(ValueError, match="start velocity cannot reach"):
+            ToppraTrajectory(*path, grid_size=2, end_path_velocity=2.0)
+        trajectory = ToppraTrajectory(*path, grid_size=2, end_path_velocity=1.0)
+        q, dq, ddq = trajectory.sample(
+            [0.0, 0.5 * trajectory.duration, trajectory.duration]
+        )
+    np.testing.assert_array_equal(q[:, 0], [0.0, 0.25, 1.0])
+    np.testing.assert_array_equal(dq[:, 0], [0.0, 0.5, 1.0])
+    np.testing.assert_array_equal(ddq[:, 0], 0.5)
+    np.testing.assert_array_equal(q[-1], path[0][-1])
+    np.testing.assert_array_equal(dq[-1], path[0][-1])
+    np.testing.assert_array_equal(trajectory.max_velocity, path[1])
+    np.testing.assert_array_equal(trajectory.max_acceleration, path[2])
+
+
+@pytest.mark.parametrize("dof", [2, 12])
+@pytest.mark.parametrize("coordinate", [1.0, 1e300])
+def test_subnormal_motion_and_limits_keep_the_same_curve_timing(dof, coordinate):
+    # Only the first joint affects the rounded chord lengths. Scaling
+    # the second joint and both its limits leaves the timing unchanged.
+    points = np.zeros((3, dof))
+    points[:, 0] = [0.0, 0.5 * coordinate, coordinate]
+    points[:, 1] = np.array([0.0, -2.0, 1.0]) * (2.0**-180)
+    velocity, acceleration = np.ones(dof), np.ones(dof)
+    velocity[:2] = [4.0 * coordinate, 3.0 * 2.0**-180]
+    acceleration[:2] = [10.0 * coordinate, 2.0**-180]
+    options = {
+        "grid_size": 17,
+        "start_path_velocity": 0.01,
+        "end_path_velocity": 0.015,
+    }
+    reference = ToppraTrajectory(points, velocity, acceleration, **options)
+    unit = np.ones(dof)
+    unit[1] = 2.0**-894
+    inputs = (points * unit, velocity * unit, acceleration * unit)
+    for value in inputs:
+        value.setflags(write=False)
+    with np.errstate(all="raise"):
+        actual = ToppraTrajectory(*inputs, **options)
+        query = np.linspace(0.0, 1.0, 257)
+        samples = actual.sample(query * actual.duration)
+    for stored, original in zip(
+        (actual.waypoints, actual.max_velocity, actual.max_acceleration), inputs
+    ):
+        assert not stored.flags.writeable
+        assert not np.shares_memory(stored, original)
+        np.testing.assert_array_equal(stored, original)
+    np.testing.assert_allclose(actual.result.times, reference.result.times, rtol=2e-13)
+    np.testing.assert_allclose(
+        actual.result.path_speeds, reference.result.path_speeds, rtol=2e-13
+    )
+    for observed, expected in zip(
+        samples, reference.sample(query * reference.duration)
+    ):
+        np.testing.assert_allclose(
+            observed, expected * unit, rtol=2e-12, atol=np.nextafter(0.0, 1.0)
+        )
+
+
 @pytest.mark.parametrize("coordinate", [1e306, 4e306, 1e307])
 @pytest.mark.parametrize("clock", [1e-120, 1e-8, 0.1, 1.0, 2.0])
 @pytest.mark.parametrize("at_rest", [False, True])
@@ -146,3 +212,75 @@ def test_bernstein_controls_may_exceed_range_while_the_curve_remains_finite(
         ):
             assert np.isfinite(actual).all()
             np.testing.assert_allclose(actual / scale, expected, rtol=2e-10, atol=2e-11)
+
+
+@pytest.mark.parametrize("coordinate", [1.0, 1e307])
+@pytest.mark.parametrize("second_limit", [1.8, 1e307])
+def test_nonbinding_acceleration_ratios_may_exceed_float_range(
+    coordinate, second_limit
+):
+    # The second joint may still constrain the motion. Preserve its bound
+    # even when another joint would allow any finite squared path speed.
+    points = np.array([[0.0, 0.0], [0.25, 0.2], [1.0, -0.2]])
+    velocity = [1.0, 0.7]
+    acceleration = np.array([1e307, second_limit])
+    reference = ToppraTrajectory(
+        points,
+        velocity,
+        np.minimum(acceleration, 1e6),
+        grid_size=29,
+        end_path_velocity=0.025,
+    )
+    with np.errstate(over="raise", invalid="raise"):
+        actual = ToppraTrajectory(
+            points * coordinate,
+            velocity,
+            acceleration / coordinate,
+            grid_size=29,
+            end_path_velocity=0.025 / coordinate,
+        )
+        assert actual.duration / coordinate == pytest.approx(
+            reference.duration, rel=2e-12
+        )
+        fractions = np.linspace(0.001, 0.999, 127)
+        q, dq, ddq = actual.sample(fractions * actual.duration)
+        expected = reference.sample(fractions * reference.duration)
+        for value, target in zip((q / coordinate, dq, ddq * coordinate), expected):
+            np.testing.assert_allclose(value, target, rtol=2e-10, atol=1e-11)
+
+
+@pytest.mark.parametrize("velocity,acceleration", [(1e-160, 1.0), (1.0, 1e-280)])
+def test_one_tight_limit_requires_a_change_of_speed_units(velocity, acceleration):
+    points = [[0.0, 0.0], [0.5, 0.125], [1.0, 0.0]]
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        trajectory = ToppraTrajectory(
+            points, [velocity, 1.0], [acceleration, 1.0], grid_size=129
+        )
+        _, dq, ddq = trajectory.sample(np.linspace(0.0, trajectory.duration, 655))
+        peak = np.max(np.abs(dq[:, 0])) / velocity
+        peak_acceleration = np.max(np.abs(ddq[:, 0])) / acceleration
+    assert max(peak, peak_acceleration) == pytest.approx(1.0, rel=1e-10)
+
+
+def test_blocked_controls_match_the_full_grid_on_a_nonuniform_curve(monkeypatch):
+    rng = np.random.default_rng(1823)
+    points = rng.normal(size=(12, 17)).cumsum(axis=0)
+    limits = rng.uniform(0.5, 2.0, size=(2, 17))
+    grid = np.linspace(0.0, 1.0, 1009) ** 1.25
+    original = ToppraTrajectory._bernstein_controls
+    lengths = []
+
+    def observe(trajectory, first, second, ds, **kwargs):
+        lengths.append(len(ds))
+        return original(trajectory, first, second, ds, **kwargs)
+
+    monkeypatch.setattr(ToppraTrajectory, "_bernstein_controls", observe)
+    blocked = ToppraTrajectory(points, *limits, gridpoints=grid).result
+    assert len(lengths) > 1 and sum(lengths) == len(blocked.times) - 1
+
+    monkeypatch.setattr(
+        ToppraTrajectory, "_unscaled_curve_constraints", lambda *args: None
+    )
+    full = ToppraTrajectory(points, *limits, gridpoints=grid).result
+    for key in ("gridpoints", "times", "path_speeds", "path_accelerations"):
+        np.testing.assert_array_equal(getattr(blocked, key), getattr(full, key))

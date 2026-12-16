@@ -24,6 +24,21 @@ def test_natural_spline_interpolates_and_preserves_c2_continuity(count):
     np.testing.assert_allclose(left_second, 2.0 * path.c[1:], rtol=1e-11, atol=1e-9)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.longdouble])
+def test_combined_spline_evaluation_matches_individual_polynomials(dtype):
+    grid = np.array([0.0, 0.07, 0.31, 0.83, 1.0])
+    values = np.random.default_rng(750).normal(size=(grid.size, 7)).astype(dtype)
+    values[::2, 3], values[1::2, 3] = 0.0, -0.0
+    path = _NaturalCubicPath(grid, values)
+    times = np.r_[grid, np.linspace(0.0, 1.0, 127)][::-1]
+    for query in (times, times[20]):
+        for order, actual in enumerate(path.evaluate_all(query)):
+            expected = path.evaluate(query, order=order)
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(np.signbit(actual), np.signbit(expected))
+
+
 def test_natural_spline_two_waypoints_is_linear():
     path = _NaturalCubicPath(np.array([0.0, 1.0]), np.array([[1.0, 2.0], [3.0, -2.0]]))
     query = np.array([0.0, 0.25, 0.75, 1.0])
@@ -198,6 +213,83 @@ def test_toppra_result_rejects_times_inconsistent_with_motion():
         ToppraResult([0.0, 1.0], [1.0, 1.0], [0.0], [0.0, 2.0], 2.0)
 
 
+@pytest.mark.parametrize(
+    "field, boundary, error",
+    [
+        ("duration", 1.0 + 2e-12, "final time"),
+        ("gridpoints", 1.0 + (1e-12 + 1e-8), "timing"),
+        ("path_accelerations", 0.5 * (1e-10 + 1e-8), "path dynamics"),
+    ],
+)
+def test_toppra_result_preserves_the_interval_tolerances(field, boundary, error):
+    def snapshot(value):
+        values = {
+            "gridpoints": [0.0, 1.0],
+            "path_speeds": [1.0, 1.0],
+            "path_accelerations": [0.0],
+            "times": [0.0, 1.0],
+            "duration": 1.0,
+        }
+        if field == "duration":
+            values[field] = value
+        else:
+            values[field][-1] = value
+        return ToppraResult(**values)
+
+    snapshot(np.nextafter(boundary, 0.0))
+    with pytest.raises(ValueError, match=error):
+        snapshot(np.nextafter(boundary, np.inf))
+
+
+def test_toppra_result_checks_block_boundaries_in_validation_order():
+    count = (1 << 14) + 2
+    grid = np.linspace(0.0, 1.0, count)
+    times = grid.copy()
+    speeds = np.ones(count)
+    acceleration = np.zeros(count - 1)
+    ToppraResult(grid, speeds, acceleration, times, 1.0)
+    times[1] *= 0.5
+    with pytest.raises(ValueError, match="timing"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+    # A later dynamics error still takes precedence over an earlier clock
+    # error. The final interval starts at the previous block's last node.
+    acceleration[-1] = 1.0
+    with pytest.raises(ValueError, match="violates interval path dynamics"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+    acceleration[0] = 1.0
+    speeds[-1] = 1e200
+    with pytest.raises(ValueError, match="path dynamics must be finite"):
+        ToppraResult(grid, speeds, acceleration, times, 1.0)
+
+
+def test_toppra_result_rejects_overflowing_interval_products_without_warnings():
+    largest = np.finfo(float).max
+    with np.errstate(all="raise"):
+        with pytest.raises(ValueError, match="timing"):
+            ToppraResult([0.0, 1.0], [2.0, 2.0], [0.0], [0.0, largest], largest)
+        with pytest.raises(ValueError, match="path dynamics"):
+            ToppraResult([0.0, 1.0], [0.0, 1e154], [-7.5e307], [0.0, 2e-154], 2e-154)
+        with pytest.raises(ValueError, match="finite"):
+            ToppraResult([-largest, largest], [1.0, 1.0], [0.0], [0.0, 1.0], 1.0)
+
+
+def test_numpy_velocity_caps_compare_all_joint_extrema_in_an_interval():
+    # The first two quadratics peak in magnitude at u = 1/2. Their
+    # absolute extrema are 3 and 1. The third joint is linear. In the
+    # final interval the tightest bound comes from the vertex at u = 1/4.
+    controls = np.array(
+        [
+            [[0.0, 0.0, -2.0], [-6.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [[4.0, 0.0, -2.0], [4.0, 2.0, 0.0], [2.0, 0.0, 2.0]],
+            [[0.0, 0.0, -2.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [[-6.0, 0.0, -2.0], [-7.0, 2.0, 0.0], [-4.0, 0.0, 2.0]],
+        ]
+    )
+    with np.errstate(all="raise"):
+        inverse_cap = ToppraTrajectory._inverse_velocity_caps(controls)
+    np.testing.assert_array_equal(inverse_cap, [9.0, 16.0, 4.0, 6.25**2])
+
+
 @pytest.mark.parametrize("seed", [3, 12, 421])
 def test_toppra_bounds_polynomial_extrema_on_nonuniform_intervals(seed):
     points = np.random.default_rng(seed).normal(size=(6, 3))
@@ -360,6 +452,31 @@ def test_toppra_aligned_grid_has_no_roundoff_subdivisions(grid_size, duration):
     assert len(trajectory.result.gridpoints) == grid_size
 
 
+@pytest.mark.parametrize("grid_size", [2, 37, 129, 503])
+def test_default_grid_matches_individual_segment_subdivisions(grid_size):
+    # Dyadic knots make the exact subdivision counts independent of any
+    # near-integer tolerance at the segment boundaries.
+    knots = np.r_[0.0, np.cumsum(np.tile([1.0, 2.0, 3.0, 10.0], 8))] / 128.0
+    trajectory = ToppraTrajectory(
+        knots[:, None], [1.0], [2.0], grid_size=np.int64(grid_size)
+    )
+    counts = np.ceil(np.diff(knots) * (grid_size - 1)).astype(int)
+    expected = np.concatenate(
+        [
+            np.linspace(start, end, count, endpoint=False)
+            for start, end, count in zip(knots[:-1], knots[1:], counts)
+        ]
+        + [knots[-1:]]
+    )
+    np.testing.assert_array_equal(trajectory.result.gridpoints, expected)
+
+
+def test_grid_size_cannot_overflow_into_a_coarse_grid():
+    # Far outside the addressable array range, including on 64-bit builds.
+    with np.errstate(all="raise"), pytest.raises(ValueError, match="grid_size"):
+        ToppraTrajectory([[0.0], [0.5], [1.0]], [1.0], [2.0], grid_size=1 << 80)
+
+
 @pytest.mark.parametrize("grid_size", [-10, 0, 1])
 def test_toppra_rejects_too_small_grid_even_with_many_waypoints(grid_size):
     with pytest.raises(ValueError, match="grid_size"):
@@ -381,10 +498,8 @@ def test_toppra_custom_grid_snapping_preserves_short_spline_segments():
 def test_numpy_projection_matches_general_half_plane_elimination(
     dof, zero_coefficients, scale
 ):
-    from holistic_motion.trajectory.toppra import (
-        _IntervalConstraints,
-        _projection_caps,
-    )
+    from holistic_motion.trajectory.toppra import _projection_caps
+    from toppra_reference import projection_cap
 
     generator = np.random.default_rng(20261014 + dof)
     aa = scale * generator.normal(size=(10, 3 * dof))
@@ -395,10 +510,10 @@ def test_numpy_projection_matches_general_half_plane_elimination(
     velocity_cap = scale * generator.uniform(0.1, 2.0, size=(10, 1))
     a = np.concatenate((aa, -aa, velocity_cap, np.zeros_like(velocity_cap)), axis=1)
     b = np.concatenate((bb, -bb, np.zeros_like(velocity_cap), velocity_cap), axis=1)
-    expected = np.array(
-        [_IntervalConstraints(left, right).cap for left, right in zip(a, b)]
+    expected = np.array([projection_cap(left, right) for left, right in zip(a, b)])
+    np.testing.assert_allclose(
+        _projection_caps(aa, bb, velocity_cap[:, 0]), expected, rtol=1e-12, atol=0.0
     )
-    np.testing.assert_allclose(_projection_caps(a, b), expected, rtol=1e-12, atol=0.0)
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
@@ -409,7 +524,7 @@ def test_numpy_projection_rejects_nonfinite_half_planes(invalid):
     b = a.copy()
     a[1, 0] = invalid
     with pytest.raises(ValueError, match="constraints must be finite"):
-        _projection_caps(a, b)
+        _projection_caps(a, b, np.ones(2))
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])

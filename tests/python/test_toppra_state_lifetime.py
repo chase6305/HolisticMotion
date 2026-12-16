@@ -62,38 +62,116 @@ def test_numpy_result_duration_is_an_owned_scalar():
     assert result.duration == result.times[-1]
 
 
+def _assert_arrays_released(references):
+    # PyPy can finalize a native NumPy view and its backing array in
+    # different collections. Allow for chains of slices and broadcasts.
+    assert references
+    for _ in range(6):
+        gc.collect()
+        if all(reference() is None for reference in references):
+            return
+    pytest.fail("construction arrays are still reachable")
+
+
 @pytest.mark.parametrize("grid_size", [64, 2048])
+@pytest.mark.parametrize("linear", [False, True])
 def test_numpy_grid_positions_are_released_before_constraint_construction(
-    monkeypatch, grid_size
+    monkeypatch, grid_size, linear
 ):
     positions = []
     evaluate = _NaturalCubicPath.evaluate_all
-    compute = ToppraTrajectory._compute
+    coefficients = ToppraTrajectory._interval_coefficients
 
     def observe_positions(path, grid):
         values = evaluate(path, grid)
         positions.append((weakref.ref(values[0]), values[0].nbytes))
         return values
 
-    def compute_after_release(trajectory, *args):
-        assert positions
-        # PyPy may need a second collection to release extension-backed arrays.
-        gc.collect()
-        gc.collect()
-        assert all(reference() is None for reference, _ in positions)
-        return compute(trajectory, *args)
+    def coefficients_after_release(trajectory, *args):
+        _assert_arrays_released([reference for reference, _ in positions])
+        return coefficients(trajectory, *args)
 
     monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_positions)
-    monkeypatch.setattr(ToppraTrajectory, "_compute", compute_after_release)
+    monkeypatch.setattr(
+        ToppraTrajectory, "_interval_coefficients", coefficients_after_release
+    )
+    points = [[0.0, 0.0, 0.0], [1.0, 0.5, -0.25]]
+    if not linear:
+        points.insert(1, [0.5, 0.2, -0.25])
     trajectory = ToppraTrajectory(
-        [[0.0, 0.0, 0.0], [1.0, 0.5, -0.25]],
+        points,
         [1.0, 1.0, 1.0],
         [2.0, 2.0, 2.0],
         grid_size=grid_size,
     )
-    assert sum(size for _, size in positions) == grid_size * 3 * 8
+    evaluations = 2 if linear else trajectory.result.gridpoints.size
+    assert sum(size for _, size in positions) == evaluations * 3 * 8
     sampled, *_ = trajectory.sample([0.0, trajectory.duration])
-    np.testing.assert_allclose(sampled, trajectory.waypoints, atol=1e-15)
+    np.testing.assert_allclose(sampled, trajectory.waypoints[[0, -1]], atol=1e-15)
+
+
+@pytest.mark.parametrize("clock", [1.0, 1e-90])
+def test_numpy_regular_grid_releases_derivatives_before_reachability(
+    monkeypatch, clock
+):
+    derivatives = []
+    coefficients = ToppraTrajectory._interval_coefficients
+    solve = ToppraTrajectory._solve_intervals
+
+    def observe(trajectory, first, second):
+        derivatives.extend((weakref.ref(first), weakref.ref(second)))
+        return coefficients(trajectory, first, second)
+
+    def solve_after_release(*args):
+        _assert_arrays_released(derivatives)
+        derivatives.clear()
+        return solve(*args)
+
+    monkeypatch.setattr(ToppraTrajectory, "_interval_coefficients", observe)
+    monkeypatch.setattr(
+        ToppraTrajectory, "_solve_intervals", staticmethod(solve_after_release)
+    )
+    trajectory = ToppraTrajectory(
+        [[0.0, 0.0], [0.3, 0.5], [1.0, 1.0]],
+        np.full(2, clock),
+        np.array([2.0, 1e12]) * clock**2,
+        grid_size=513,
+        end_path_velocity=0.1 * clock,
+    )
+    assert not derivatives
+    assert trajectory.result.path_speeds[-1] == 0.1 * clock
+
+
+@pytest.mark.parametrize("count", [2, 7])
+@pytest.mark.parametrize("clock", [1.0, 1e-90])
+def test_numpy_sampling_releases_grid_derivatives(monkeypatch, count, clock):
+    derivatives = []
+    grids = []
+    evaluate = _NaturalCubicPath.evaluate_all
+
+    def observe_derivatives(path, grid):
+        values = evaluate(path, grid)
+        grids.append(weakref.ref(grid))
+        derivatives.extend(weakref.ref(value) for value in values[1:])
+        return values
+
+    monkeypatch.setattr(_NaturalCubicPath, "evaluate_all", observe_derivatives)
+    points = np.random.default_rng(259).normal(size=(count, 7))
+    trajectory = ToppraTrajectory(
+        points,
+        np.full(7, clock),
+        np.full(7, 2.0 * clock**2),
+        end_path_velocity=0.001 * clock,
+        grid_size=257,
+    )
+    result = trajectory.result
+    temporary_grids = [grid for grid in grids if grid() is not result.gridpoints]
+    assert derivatives
+    _assert_arrays_released(derivatives + temporary_grids)
+    position, velocity, acceleration = trajectory.sample(result.times)
+    np.testing.assert_allclose(position[[0, -1]], points[[0, -1]], atol=1e-12)
+    assert np.max(np.abs(velocity) / clock) <= 1.0 + 1e-9
+    assert np.max(np.abs(acceleration) / clock**2) <= 2.0 + 1e-8
 
 
 @pytest.mark.parametrize("limit_name", ["max_velocity", "max_acceleration"])

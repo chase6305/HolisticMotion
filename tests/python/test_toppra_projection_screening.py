@@ -5,12 +5,11 @@ import pytest
 from holistic_motion.trajectory import ToppraTrajectory, toppra
 
 
-def _complete_caps(a, b):
+def _complete_caps(aa, bb, inverse_cap):
     """Evaluate every distinct strip pair without screening or row chunks."""
 
-    count = (a.shape[1] - 2) // 2
+    count = aa.shape[1]
     left, right = np.triu_indices(count, k=1)
-    aa, bb = a[:, :count], b[:, :count]
     determinant = np.abs(aa[:, left] * bb[:, right] - bb[:, left] * aa[:, right])
     valid = (bb[:, left] != 0.0) & (bb[:, right] != 0.0) & (determinant > 0.0)
     pair = np.divide(
@@ -19,7 +18,7 @@ def _complete_caps(a, b):
         out=np.full_like(determinant, np.inf),
         where=valid,
     )
-    velocity = b[:, -1:]
+    velocity = inverse_cap[:, None]
     divisor = np.abs(aa) * velocity
     valid = (((aa < 0.0) & (bb > 0.0)) | ((aa > 0.0) & (bb < 0.0))) & (divisor > 0.0)
     bound = np.divide(
@@ -32,14 +31,6 @@ def _complete_caps(a, b):
         np.min(pair, axis=1, initial=np.inf),
         np.min(bound, axis=1, initial=np.inf),
     ).astype(float)
-
-
-def _half_planes(aa, bb, velocity):
-    zeros = np.zeros_like(velocity)
-    return (
-        np.concatenate((aa, -aa, velocity, zeros), axis=1),
-        np.concatenate((bb, -bb, zeros, velocity), axis=1),
-    )
 
 
 @pytest.mark.parametrize("count", [47, 48, 96, 384])
@@ -87,21 +78,32 @@ def test_screening_preserves_every_pair_minimum(count, pattern, strided):
         aa = -1e12 * bb + aa
     elif pattern == 12:
         aa = -bb
-    velocity = generator.uniform(0.1, 2.0, (7, 1))
-    a, b = _half_planes(aa, bb, velocity)
+    inverse_cap = generator.uniform(0.1, 2.0, 7)
     if strided:
-        storage_a = np.empty((a.shape[0], 2 * a.shape[1]))
+        storage_a = np.empty((aa.shape[0], 2 * aa.shape[1]))
         storage_b = np.empty_like(storage_a)
-        storage_a[:, ::2], storage_b[:, ::2] = a, b
-        a, b = storage_a[::-2, ::2], storage_b[::-2, ::2]
-        assert not a.flags.c_contiguous
-        assert a.strides[0] < 0 and a.strides[1] > a.itemsize
-    before = (a.tobytes(), b.tobytes())
-    expected = _complete_caps(a, b)
-    actual = toppra._projection_caps(a, b)
+        storage_a[:, ::2], storage_b[:, ::2] = aa, bb
+        aa, bb = storage_a[::-2, ::2], storage_b[::-2, ::2]
+        inverse_cap = inverse_cap[::-2]
+        assert not aa.flags.c_contiguous
+        assert aa.strides[0] < 0 and aa.strides[1] > aa.itemsize
+    before = (aa.tobytes(), bb.tobytes(), inverse_cap.tobytes())
+    expected = _complete_caps(aa, bb, inverse_cap)
+    actual = toppra._projection_caps(aa, bb, inverse_cap)
     assert actual.dtype == expected.dtype
     assert actual.tobytes() == expected.tobytes()
-    assert (a.tobytes(), b.tobytes()) == before
+    assert (aa.tobytes(), bb.tobytes(), inverse_cap.tobytes()) == before
+
+
+@pytest.mark.parametrize("count", [6, 9, 15])
+def test_screening_long_narrow_problems_preserves_the_complete_projection(count):
+    generator = np.random.default_rng(3919)
+    aa, bb = generator.normal(size=(2, 1101, count))
+    aa[::2] = -bb[::2]
+    inverse_cap = generator.uniform(0.1, 2.0, len(aa))
+    expected = _complete_caps(aa, bb, inverse_cap)
+    actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual.tobytes() == expected.tobytes()
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.longdouble])
@@ -111,22 +113,139 @@ def test_other_coefficient_dtypes_keep_complete_projection(dtype, scale):
     aa = (scale * generator.normal(size=(5, 48))).astype(dtype)
     bb = (scale * generator.normal(size=aa.shape)).astype(dtype)
     aa[:, ::3], bb[:, ::4] = 0.0, -0.0
-    a, b = _half_planes(aa, bb, np.full((5, 1), scale, dtype=dtype))
-    assert toppra._projection_caps(a, b).tobytes() == _complete_caps(a, b).tobytes()
+    inverse_cap = np.full(5, scale, dtype=dtype)
+    assert (
+        toppra._projection_caps(aa, bb, inverse_cap).tobytes()
+        == _complete_caps(aa, bb, inverse_cap).tobytes()
+    )
+
+
+@pytest.mark.parametrize("count", [127, 128, 129, 257, 259])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.longdouble])
+def test_complete_projection_keeps_minima_across_strip_blocks(count, dtype):
+    # A winner within the final block, across two blocks, or contributed
+    # by the velocity cap alone. The last row has no finite bound.
+    aa = np.zeros((4, count), dtype=dtype)
+    bb = np.zeros_like(aa)
+    aa[0, -2:], bb[0, -2:] = [0.5, -0.5], 1.0
+    aa[1, [0, -1]], bb[1, [0, -1]] = [0.25, -0.25], -1.0
+    aa[2, -1], bb[2, -1] = -2.0, 0.5
+    inverse_cap = np.ones(4, dtype=dtype)
+    expected = _complete_caps(aa, bb, inverse_cap)
+    with np.errstate(all="raise"):
+        pairs = toppra._pair_projection_caps(aa, bb)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    without_velocity = _complete_caps(aa, bb, np.zeros_like(inverse_cap))
+    assert pairs.astype(float).tobytes() == without_velocity.tobytes()
+    assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("count", [15, 16, 17, 47, 48])
+def test_near_ties_are_retained_on_both_sides_of_screening(count):
+    # The velocity cap can lose by a single ulp. In the other row two
+    # nearly identical lower endpoints compete for the same upper one.
+    # Repeat the rows to exercise screening even on narrower matrices.
+    columns = np.arange(count)
+    bb = np.stack(
+        [np.array([0.9, 0.5])[columns % 2], np.array([0.1, 0.7, 0.4])[columns % 3]]
+    )
+    aa = np.stack(
+        [
+            np.array([-0.8, -0.6])[columns % 2],
+            -2.0 * bb[1] + np.array([0.1, -0.1, 0.1])[columns % 3],
+        ]
+    )
+    aa, bb = np.tile(aa, (72, 1)), np.tile(bb, (72, 1))
+    inverse_cap = np.tile([0.1, 0.0], 72)
+    with np.errstate(all="raise"):
+        expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert expected[0] < 10.0
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_velocity_winner_needs_no_pair_table(monkeypatch):
+    # At x=y the strip residuals are small. The velocity projection
+    # therefore wins over all pairs even though the strips are distinct.
+    bb = np.linspace(0.1, 2.0, 1536)[None, :]
+    aa = 0.01 - bb
+    inverse_cap = np.array([1.0])
+    expected = np.min((bb + 1.0) / -aa)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a certified velocity winner needs no pair indices")
+
+    monkeypatch.setattr(np, "triu_indices", unexpected)
+    with np.errstate(all="raise"):
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual[0] == expected
+
+
+def test_velocity_only_projection_has_no_coupled_bound():
+    # Independent velocity caps can restrict each node but create no pair.
+    aa = np.empty((3, 0))
+    bb, inverse_cap = aa.copy(), np.ones(3)
+    np.testing.assert_array_equal(
+        toppra._projection_caps(aa, bb, inverse_cap), np.full(3, np.inf)
+    )
+
+
+def test_wide_projection_bounds_complete_pair_storage(monkeypatch):
+    # Outside the screening range every pair must be visited. Guard the
+    # index request before NumPy can allocate a full quadratic table.
+    count = 1536
+    aa = np.zeros((1, count))
+    bb = np.zeros_like(aa)
+    aa[0, [0, -1]], bb[0, [0, -1]] = [1e101, -1e101], 1e101
+    inverse_cap = np.ones(1)
+    original = np.triu_indices
+
+    def bounded(n, k=0, m=None):
+        assert n * (n if m is None else m) <= 1 << 14
+        return original(n, k=k, m=m)
+
+    monkeypatch.setattr(np, "triu_indices", bounded)
+    with np.errstate(all="raise"):
+        cap = toppra._projection_caps(aa, bb, inverse_cap)
+    assert cap[0] == (2e101 / (2.0 * (1e101 * 1e101)))
+
+
+def test_cross_block_products_keep_the_diagonal_rounding_dtype():
+    # The two products round to the same float32 value. Comparing the pair
+    # across a block boundary must not turn an infinite cap into a finite one.
+    aa = np.zeros((1, 129))
+    bb = np.zeros_like(aa)
+    aa[0, [0, -1]] = 1.0
+    bb[0, [0, -1]] = [1.0, 1.0 + 2.0**-25]
+    inverse_cap = np.zeros(1)
+    assert np.isinf(toppra._projection_caps(aa.astype(np.float32), bb, inverse_cap)[0])
+
+
+def test_complete_projection_does_not_evaluate_self_pairs():
+    # Squaring the isolated large normal overflows. No distinct pair does.
+    aa = np.ones((1, 259))
+    aa[0, 128] = 1e200
+    bb, inverse_cap = aa.copy(), np.ones(1)
+    with np.errstate(all="raise"):
+        assert np.isinf(toppra._projection_caps(aa, bb, inverse_cap)[0])
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
-def test_large_projection_rejects_nonfinite_coefficients(invalid):
-    a, b = _half_planes(np.ones((2, 48)), np.ones((2, 48)), np.ones((2, 1)))
-    b[1, -3] = invalid
+@pytest.mark.parametrize("field", ["strip", "velocity"])
+def test_large_projection_rejects_nonfinite_coefficients(invalid, field):
+    aa, bb, inverse_cap = np.ones((2, 48)), np.ones((2, 48)), np.ones(2)
+    if field == "strip":
+        bb[1, -3] = invalid
+    else:
+        inverse_cap[1] = invalid
     with pytest.raises(ValueError, match="constraints must be finite"):
-        toppra._projection_caps(a, b)
+        toppra._projection_caps(aa, bb, inverse_cap)
 
 
 @pytest.mark.parametrize("count", [47, 48, 384])
 def test_projection_accepts_empty_row_batches(count):
-    a = np.empty((0, 2 * count + 2))
-    assert toppra._projection_caps(a, a.copy()).shape == (0,)
+    aa = np.empty((0, count))
+    assert toppra._projection_caps(aa, aa.copy(), np.empty(0)).shape == (0,)
 
 
 @pytest.mark.parametrize("scale", [1e-200, 1e-101, 1.0, 1e101, 1e155])
@@ -136,10 +255,10 @@ def test_exact_difference_strips_preserve_underflow_and_overflow(scale, zero_col
     bb = scale * generator.uniform(-1.0, 1.0, (3, 48))
     if zero_columns:
         bb[:, ::3] = -0.0
-    a, b = _half_planes(-bb, bb, np.ones((3, 1)))
+    aa, inverse_cap = -bb, np.ones(3)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        expected = _complete_caps(a, b)
-        actual = toppra._projection_caps(a, b)
+        expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
     assert actual.tobytes() == expected.tobytes()
 
 
@@ -147,10 +266,10 @@ def test_negligible_pilot_products_preserve_caller_floating_error_policy():
     aa = np.zeros((1, 48))
     bb = np.full_like(aa, 1e100)
     aa[0, 1], bb[0, 0] = 1e-100, 1e-100
-    a, b = _half_planes(aa, bb, np.ones((1, 1)))
+    inverse_cap = np.ones(1)
     with np.errstate(all="raise"):
-        expected = _complete_caps(a, b)
-        actual = toppra._projection_caps(a, b)
+        expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
         assert actual.tobytes() == expected.tobytes()
         assert all(policy == "raise" for policy in np.geterr().values())
 
@@ -159,9 +278,9 @@ def test_complete_fallback_preserves_underflow_exceptions():
     generator = np.random.default_rng(719)
     aa = 1e-200 * generator.normal(size=(1, 48))
     bb = 1e-200 * generator.normal(size=aa.shape)
-    a, b = _half_planes(aa, bb, np.ones((1, 1)))
+    inverse_cap = np.ones(1)
     with np.errstate(under="raise"), pytest.raises(FloatingPointError):
-        toppra._projection_caps(a, b)
+        toppra._projection_caps(aa, bb, inverse_cap)
 
 
 @pytest.mark.parametrize("unique_count", [1, 2, 3, 8, 9, 17])
@@ -178,10 +297,30 @@ def test_exact_candidate_duplicates_preserve_distinct_and_nearby_normals(
     aa, bb = (aa[permutation] * signs)[None, :], (bb[permutation] * signs)[None, :]
     if perturb:
         aa[0, 0] = np.nextafter(aa[0, 0], np.inf)
-    a, b = _half_planes(aa, bb, np.ones((1, 1)))
+    inverse_cap = np.ones(1)
     with np.errstate(all="raise"):
-        expected = _complete_caps(a, b)
-        actual = toppra._projection_caps(a, b)
+        expected = _complete_caps(aa, bb, inverse_cap)
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_ambiguous_rows_can_have_different_numbers_of_distinct_strips(monkeypatch):
+    # At x=1 the positive and negative strips meet at -y/x=0. All
+    # constraints tie, but each row has only a few distinct normals.
+    index = np.arange(96)[None, :] % np.array([[2], [8], [24]])
+    aa = np.where(index % 2, 1.0, -1.0)
+    bb = index + 0.5
+    inverse_cap = np.zeros(3)
+    expected = _complete_caps(aa, bb, inverse_cap)
+    original = np.triu_indices
+
+    def bounded(n, k=0, m=None):
+        assert n <= 24
+        return original(n, k=k, m=m)
+
+    monkeypatch.setattr(np, "triu_indices", bounded)
+    with np.errstate(all="raise"):
+        actual = toppra._projection_caps(aa, bb, inverse_cap)
     assert actual.tobytes() == expected.tobytes()
 
 

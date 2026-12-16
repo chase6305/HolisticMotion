@@ -28,24 +28,35 @@ before conversion; shared acyclic real objects remain supported.
 NumPy uses scaled chord norms when squaring finite coordinates would overflow.
 Unrepresentable waypoint differences or chord lengths raise `ValueError`.
 
-The implementation uses squared path velocity as its state. Paths with more
-than two waypoints propagate controllable intervals backward, then select the
-largest reachable speed at each forward step. It has
-no runtime dependency on the upstream TOPPRA package or an external LP/QP
-solver.
+## TOPPRA timing with NumPy
 
-The NumPy implementation eliminates symmetric acceleration bounds in bounded
-CPU chunks. Two-waypoint natural splines are straight lines: their squared-speed
-profile is the minimum of a velocity cap and cumulative acceleration budgets
-from each endpoint. NumPy evaluates these prefix/suffix budgets on the caller's
-grid, preserving boundary feasibility and checking every interval constraint.
-As before, a two-node grid with both endpoints at rest requires refinement.
+TOPPRA uses squared path speed as its state. For more than two waypoints it
+propagates controllable intervals backward and selects the largest reachable
+speed at each forward step. It needs no external LP/QP solver or upstream
+TOPPRA package.
 
-Extreme spatial and time scales use normalized speed variables for
-solving and sampling, then restore the requested physical units. Positive reachable speeds
-remain valid at small magnitudes; unrepresentable boundary speeds raise
-`ValueError`. Both backends keep inactive joint constraints finite when a
+A two-waypoint natural spline is a straight line. Its derivative is constant,
+so every acceleration constraint bounds the change in squared path speed.
+NumPy retains the tightest bound for each interval. It compares nearly tied
+joints at the interval's actual width to preserve floating-point rounding.
+The velocity cap and cumulative acceleration budgets from both ends determine
+the squared-speed profile. NumPy checks whether the requested speed change
+is feasible using `(end - start) * (end + start)` before rounding can erase
+the difference between the squared speeds. When subtracting two profile
+values would lose precision, it computes the interval acceleration from
+the distances covered during acceleration and braking. A two-node grid
+with both endpoints at rest needs refinement.
+
+### Physical units and numerical range
+
+For extreme spatial and time scales, the solver and sampler normalize speed
+and then restore physical units. Small positive speeds remain valid when
+representable. Both backends keep inactive joint constraints finite when a
 normalized limit underflows, including their Torch adjoints.
+In NumPy, a joint that moves by a subnormal amount can still constrain the
+path. The solver scales that coordinate and its limits by the same power of
+two after computing the physical chord lengths. The trajectory's public
+arrays and samples use the original units.
 For very large NumPy geometry, the spline solve scales coordinate differences
 per axis and acceleration constraints normalize before short-interval division.
 Large-coordinate sampling combines motion in normalized spline coordinates,
@@ -53,26 +64,50 @@ then restores coordinate and time units together using cached representable
 factors or their binary exponents.
 This avoids intermediate overflow and underflow while retaining representable
 physical outputs. Constraint ratios also retain their limits when a normalized
-limit alone would overflow. Final physical spline coefficients, constraint-grid
-positions and derivatives must be finite; otherwise construction raises `ValueError`.
+limit alone would overflow. Construction raises `ValueError` if physical spline
+coefficients, constraint-grid positions or derivatives are nonfinite.
 If unscaled interval coefficients exceed float64 range, a binary speed unit is
 chosen from conservative logarithmic bounds before forming those coefficients.
 This also supports very large paths with ordinary physical limits on fine grids.
+NumPy treats a bound beyond the representable squared-speed range as
+nonbinding. Other joints still constrain the trajectory. The returned speeds,
+their squares and all times must be finite. If restoring physical units
+overflows at the largest float64 value, NumPy checks the derivative at half
+scale. It returns the signed limit only within the relative rounding tolerance
+(`1e-10` for velocity and `1e-8` for acceleration). Larger overflows raise
+`ValueError`.
 
-With more than two waypoints and zero terminal path speed, rest belongs to every backward
-controllable interval. The solver propagates only its upper bound and checks
-all interval half-planes after the forward pass. Nonzero terminal speeds use
-the full two-bound solve; nonzero initial speeds are supported in both cases.
-This specialization follows the approach in EmbodiChain's
+### Boundary speeds and sampling
+
+A zero terminal speed puts rest in every backward controllable interval.
+NumPy then needs only the upper bound, following the approach in EmbodiChain's
 `feat/differentiable-toppra` branch (commits `49d76866` and `748006a1`).
+For a nonzero terminal speed it propagates both bounds until an interval
+includes rest. Setting both adjacent squared speeds to zero satisfies every
+earlier interval, so the remaining lower bounds are also zero. Both cases
+support a nonzero initial speed. A moving terminal boundary retains both
+forward feasibility checks along the whole path.
 The default API retains its NumPy-only runtime and natural cubic geometry.
 The optional Torch API below adds differentiable CPU/CUDA execution.
 
-`start_path_velocity` and `end_path_velocity` specify endpoint speeds of the
-normalized chord-length parameter, both zero by default. Feasible results
-preserve these values. Requests that are infeasible under the current grid's
-constraints raise `ValueError`; no subsequent global time scaling changes the
-requested endpoint speeds.
+`start_path_velocity` and `end_path_velocity` specify speeds of the normalized
+chord-length parameter. Both default to zero. NumPy preserves feasible
+requests without rescaling the final timing. If a positive speed rounds to
+zero when squared in solver units, construction raises `ValueError`.
+For very slow intervals, NumPy uses a local time unit to avoid squaring
+an elapsed time that would overflow. A path acceleration can round to zero
+in the result array while its contribution to a joint acceleration remains
+representable. Sampling retains this contribution.
+
+At an interior timing node, NumPy sampling uses the acceleration of the
+interval to its right. At and beyond the final time it uses the exact last
+waypoint, the terminal path speed and the last interval's acceleration.
+At both endpoints it multiplies the physical path derivative by the
+requested path speed to obtain joint velocity.
+Just before the end, NumPy integrates backward from the terminal speed
+and evaluates the final polynomial relative to the last waypoint. This
+preserves a small remaining displacement even when the normalized path
+parameter would round to one.
 
 ## Differentiable CPU and CUDA timing
 
@@ -298,6 +333,8 @@ The compatibility spellings `--urdf-path` and `--urdf_path` are also accepted.
 When launched directly from a built source checkout, the example automatically
 enters `scripts/run.sh`.
 
+### Grid and timing checks
+
 The path interpolator is a joint-space natural cubic spline. Each interval uses
 analytic extrema of the path derivative to bound velocity, and Bernstein
 coefficients of the quadratic acceleration polynomial to bound acceleration.
@@ -313,36 +350,78 @@ and continuous limit enforcement. Custom grid endpoints within
 `1e-12` of 0 and 1 are canonicalized to those exact values without modifying the
 input; interior gridpoints must remain inside the path domain. Custom points
 within `8 * float64 epsilon` of a spline knot are replaced by that exact knot.
-Distinct spline knots are always retained. `ToppraResult` also checks
-that its speed, acceleration, and time arrays describe consistent motion.
+Distinct spline knots are always retained. `ToppraResult` checks speed,
+acceleration and time consistency in blocks to bound temporary storage.
+It rejects nonfinite changes in squared speed or integrated distances.
 Near a stop, its dynamics residual is compared against the scale of all terms
 in the interval equation, so changing time units does not turn cancellation
 roundoff into a spurious validation failure.
 
-For multi-waypoint paths ending at rest, the NumPy solver prepares the required
-coefficient rows in batches before the backward and forward passes. It reuses
-the original matrices for final constraint validation. Projection scratch
-buffers are also reused within each bounded interval chunk. Joints whose
-waypoints are exactly constant contribute only redundant zero acceleration
-strips, which are omitted from the solver; their positions, samples, and input
-limit validation are retained. Moving joints keep every original strip.
-Large coordinate differences go directly through the required normalized spline
-fit. Sampling reuses its own coefficient and derivative buffers, leaving the
-cached spline and earlier results intact; queries for one sample of one joint
-retain the short expression path.
+### Interval constraints and reachability
 
-For larger float64 problems, projection screens constraint pairs using
-conservative rounding bounds, then evaluates retained pairs with the original
-arithmetic. Small problems, uncertain candidates, and coefficients outside the
-guarded range use complete pair elimination. No moving-joint constraint is
-removed. Exact difference strips skip pair determinants that cancel to zero.
-Constraint matrices are released before creating the immutable timing snapshot,
-which owns its grid copy.
+For two adjacent squared path speeds `x` and `y`, NumPy stores each
+acceleration constraint once as `|a*x + b*y| <= 1`. It orients the coefficients
+so `b >= 0` and uses the two sides of the same strip to compute upper and lower
+bounds. The velocity limit bounds each speed independently. NumPy can omit
+a strip when these limits alone guarantee slack in every interval. If every
+strip has slack, the solver can intersect adjacent velocity caps directly.
+It still checks the resulting profile across the path.
+
+NumPy predicts each node's speed to evaluate many transitions together.
+The forward pass starts with the prescribed speed. At later nodes it uses
+the smaller of the backward cap and the preceding interval's velocity
+limit. On long acceleration or braking ramps it can follow one estimated
+limiting strip per interval, including after a change in the local speed cap.
+Both passes check the retained strips and reuse a transition only for an
+exact input match. A changed speed requires a new check of the adjacent
+transition. The solver propagates remaining changes in order and checks
+possible stops with the original caps.
+
+A moving endpoint may require positive lower bounds over many intervals.
+For `a < 0`, negating the lower bound gives the same backward recurrence as
+the upper bound. NumPy can use that recurrence twice, tightening the upper
+caps for `a >= 0` once the lower bounds are known. If the bounds cross, the
+solver repeats the intersections in order to handle rounding and identify
+the first infeasible step in the backward pass.
+
+### Spline and projection storage
+
+For long paths, NumPy can fit the natural cubic spline by solving groups
+of tridiagonal rows together. It verifies each group's input against the
+preceding group's final row bit for bit. A mismatch triggers a sequential
+solve of that group before the next input is checked.
+
+Joints with identical coordinates at every waypoint still have their
+limits validated and appear in every sample. They contribute no timing
+constraints. When most joints are stationary, NumPy can fit the spline
+to just the moving joints and restore the original column order at sampling
+time. Chord lengths still use the complete waypoint vectors.
+
+For large float64 projections, adding `b` to `a` leaves every pair determinant
+unchanged. The reciprocal of any pair's speed-squared bound is therefore at
+most `max(abs(a + b))`. When the velocity constraint already gives a tighter
+bound, NumPy can skip all pairs in the interval. Otherwise each strip with
+`b > 0` gives an interval for `-y/x` at the current positive bound on `x`.
+Only pairs whose lower and upper endpoints can meet or cross can tighten it.
+
+Both tests include a rounding allowance. Small problems, uncertain candidates
+and coefficients outside the guarded range use complete pair elimination.
+This fallback still takes quadratic work in the number of strips. It visits
+blocks of up to 128 strips per side, bounding the temporary pair arrays even
+for a single wide interval. Exact difference strips can skip determinants
+known to cancel to zero.
+
+After construction the trajectory retains the spline and the immutable timing
+snapshot. It shares the snapshot's grid and releases the grid derivative arrays
+and solver matrices. Large sample batches write directly into the returned
+arrays in blocks. Each query owns its output buffers.
+
+### Closely spaced grid nodes
 
 Very close grid nodes can amplify a small dimensionless solver residual into a
 larger physical acceleration error. The NumPy solver checks affected intervals
 in acceleration-limit units and verifies any conservative timing repair across
-the whole path. Very short intervals also receive this check; its rounding
+the whole path. Very short intervals also receive this check. The rounding
 budget includes uncancelled spline derivative terms and speed integration to
 cover loss of precision near a stationary path derivative.
 If such an interval distorts the reachable speed envelope, affected acceleration
@@ -355,24 +434,38 @@ Spline knots and requested endpoint speeds are retained. If no
 verified timing can be found, it raises `ValueError` and asks for adjusted
 gridpoints or waypoint spacing.
 
-To compare solver speed with a previous revision on identical custom grids:
+### Comparing revisions
+
+Compare two revisions on identical custom grids with the included benchmark.
 
 ```bash
-git show 6e56cc7:python/holistic_motion/trajectory/toppra.py > /tmp/toppra-old.py
+git show 9105c48:python/holistic_motion/trajectory/toppra.py > /tmp/toppra-old.py
 python benchmarks/compare_toppra.py --baseline /tmp/toppra-old.py --rounds 30
 ```
 
-The benchmark checks timing and sampled-motion equivalence before alternating
-baseline/candidate measurements. It prints raw timings and medians for 1, 7,
+The benchmark requires identical grids and checks that timing and sampled
+motion are finite and agree within tolerance. It then alternates the two
+versions and prints raw timings and medians for 1, 7,
 and 32 joints, three grid sizes, and zero/nonzero terminal speeds. Use
 `--waypoint-counts 2 12` to compare straight paths alongside the default
 twelve-waypoint workload. Use `--dofs 32 64 --active-dof-counts 7` to measure
 paths with seven moving joints and the remaining joints held fixed.
 For fully moving high-DOF paths, use `--dofs 16 32 64 128`.
-Comparison queries use asymmetric interior time
-fractions to avoid acceleration jumps; regressions check endpoints and interval
-ownership separately. It requires only NumPy; no robot assets or compiled
-extension are needed.
+Comparison queries use asymmetric interior time fractions to avoid acceleration
+jumps. Regression tests check endpoints and interval ownership separately.
+The benchmark needs only NumPy.
+
+Use `--grid-sizes 200 1024` to select the caller's grid sizes. The benchmark
+includes a rest-to-rest case, so two-waypoint paths require at least three
+grid points. The report includes the actual sizes after merging spline knots.
+Add `--sample-count 4096`
+to time sampling on already constructed trajectories. With `--memory`, each
+operation runs three more times outside the timing loop. The `traced_bytes`
+field reports median peak and retained allocations measured by `tracemalloc`
+while the result is alive. These counts exclude existing input arrays and
+do not measure process RSS.
+
+## Native trajectory timing
 
 Native `JointTrajectoryN`, `JointTrajectory`, `RnTrajectory`, and
 `BaseTrajectory` constructors require real waypoint and limit arrays.

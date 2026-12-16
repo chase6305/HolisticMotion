@@ -71,11 +71,11 @@ def test_large_equal_endpoint_speeds_keep_a_feasible_constant_profile(accelerati
 
 
 @pytest.mark.parametrize("grid_size", [2, 200])
-def test_unresolvable_endpoint_change_is_rejected_without_changing_requested_speed(
+def test_unreachable_endpoint_change_is_rejected_without_changing_requested_speed(
     grid_size,
 ):
     # Even this one-ulp velocity change exceeds the available acceleration.
-    with pytest.raises(ValueError, match="numerically resolvable"):
+    with pytest.raises(ValueError, match="start velocity cannot reach"):
         ToppraTrajectory(
             [[0.0], [1.0]],
             [20.0],
@@ -186,11 +186,12 @@ def test_acceleration_certificate_accounts_for_stationary_derivative_cancellatio
     index = int(np.flatnonzero(trajectory.result.gridpoints == root - delta)[0])
     x = np.zeros(trajectory.result.gridpoints.size)
     x[index + 1] = 1.0
-    bound = trajectory._acceleration_bounds(x, np.array([index]))[0]
+    path = trajectory._path_model
+    derivatives = path.evaluate_all(trajectory.result.gridpoints)[1:]
+    bound = trajectory._acceleration_bounds(x, np.array([index]), derivatives)[0]
 
     # Derive the quadratic acceleration directly from the original cubic
     # coefficients. Rounded endpoint derivatives lose digits near this root.
-    path = trajectory._path_model
     ld = np.longdouble
     left, right = trajectory.result.gridpoints[index : index + 2].astype(ld)
     segment = int(np.searchsorted(path.grid, float(left), side="right") - 1)
@@ -224,7 +225,7 @@ def test_acceleration_certificate_accounts_for_stationary_derivative_cancellatio
     "coordinate,clock", [(1.0, 1.0), (1e-6, 1e6), (1e100, 1e-50), (1e200, 1e-80)]
 )
 def test_local_repair_avoids_global_slowdown_near_flat_inflection(
-    amplitude, ratio, coordinate, clock
+    monkeypatch, amplitude, ratio, coordinate, clock
 ):
     points = np.column_stack(
         (amplitude * np.array([-1.0, -ratio, 0.0, ratio, 1.0]), np.arange(5.0) - 2.0)
@@ -237,6 +238,18 @@ def test_local_repair_avoids_global_slowdown_near_flat_inflection(
     reference = ToppraTrajectory(
         points * coordinate, velocity, acceleration, gridpoints=coarse
     )
+    # One full physical certificate per candidate suffices for both the
+    # feasibility decision and the weight adjustment after a rejection.
+    checked = []
+    evaluate = ToppraTrajectory._acceleration_bounds
+
+    def observe(self, profile, intervals, derivatives):
+        if intervals.size == profile.size - 1:
+            assert all(previous is not profile for previous in checked)
+            checked.append(profile)
+        return evaluate(self, profile, intervals, derivatives)
+
+    monkeypatch.setattr(ToppraTrajectory, "_acceleration_bounds", observe)
     trajectory = ToppraTrajectory(
         points * coordinate, velocity, acceleration, gridpoints=fine
     )
@@ -259,31 +272,84 @@ def test_local_repair_avoids_global_slowdown_near_flat_inflection(
     assert np.max(np.abs(actual_acceleration) / acceleration) <= 1.0 + 2e-8
 
 
+@pytest.mark.parametrize(
+    "a,b,inverse_cap,x",
+    [
+        (-2.0, 1.0, 0.0, [1.0, 0.0]),
+        (1.0, 2.0, 0.0, [0.0, 1.0]),
+        (0.0, 0.0, 2.0, [1.0, 0.0]),
+        (0.0, 0.0, 2.0, [0.0, 1.0]),
+    ],
+)
+def test_validation_checks_both_strip_sides_and_both_velocity_caps(
+    a, b, inverse_cap, x
+):
+    with pytest.raises(RuntimeError, match="violates interval constraints"):
+        ToppraTrajectory._validate_speed_profile(
+            np.array([[a]]), np.array([[b]]), np.array([inverse_cap]), np.array(x)
+        )
+
+
+def test_validation_uses_the_scaled_tolerance_above_the_absolute_floor():
+    # The first residual exceeds 1e-10, but the products give enough
+    # relative tolerance. The second one also exceeds that larger bound.
+    a = np.array([[-100.0]])
+    b = np.array([[101.0 + 5e-9]])
+    inverse_cap = np.zeros(1)
+    validate = ToppraTrajectory._validate_speed_profile
+    assert validate(a, b, inverse_cap, np.ones(2)).size == 0
+    b[0, 0] = 101.0 + 2e-8
+    with pytest.raises(RuntimeError, match="violates interval constraints"):
+        validate(a, b, inverse_cap, np.ones(2))
+
+
+def test_validation_keeps_the_physical_check_threshold_at_a_block_boundary():
+    # A product of exactly 1e5 still has tolerance 1e-5. The next float
+    # requires a physical check even though the two products cancel.
+    b = np.full((129, 128), np.nextafter(1e5, 0.0))
+    b[-2, -1] = 1e5
+    b[-1, -1] = np.nextafter(1e5, np.inf)
+    conditioned = ToppraTrajectory._validate_speed_profile(
+        -b, b, np.zeros(len(b)), np.ones(len(b) + 1)
+    )
+    np.testing.assert_array_equal(conditioned, [128])
+
+
 def test_conditioned_acceleration_residual_defers_to_physical_check():
-    a = np.array([[1e8, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5]])
-    assert ToppraTrajectory._validate_speed_profile(a, b, np.ones(2)).tolist() == [0]
+    a = np.array([[-1e8, 2.0]])
+    b = np.array([[1e8, 0.0]])
+    inverse_cap = np.array([0.5])
+    assert ToppraTrajectory._validate_speed_profile(
+        a, b, inverse_cap, np.ones(2)
+    ).tolist() == [0]
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "velocity", "velocity_second_row"])
 def test_physical_deferral_keeps_velocity_and_ordinary_residual_checks(kind):
-    a = np.array([[1e8, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5]])
+    a = np.array([[-1e8, 2.0]])
+    b = np.array([[1e8, 0.0]])
+    inverse_cap = np.array([0.5])
     if kind == "ordinary":
         a[0, 0], b[0, 0] = 0.0, 0.0
     elif kind == "velocity":
-        a[0, -2] = 2.0
+        inverse_cap[0] = 2.0
     else:
-        a = np.vstack((a, [0.0, 0.0, 2.0, 0.0]))
-        b = np.vstack((b, [0.0, 0.0, 0.0, 0.5]))
+        a = np.vstack((a, [0.0, 0.0]))
+        b = np.vstack((b, [0.0, 0.0]))
+        inverse_cap = np.array([0.5, 2.0])
     with pytest.raises(RuntimeError, match="violates interval constraints"):
-        ToppraTrajectory._validate_speed_profile(a, b, np.ones(a.shape[0] + 1))
+        ToppraTrajectory._validate_speed_profile(
+            a, b, inverse_cap, np.ones(a.shape[0] + 1)
+        )
 
 
 def test_conditioned_envelope_defers_affected_ordinary_interval():
-    a = np.array([[1e8, 0.0, 0.5, 0.0], [0.0, 2.0, 0.5, 0.0]])
-    b = np.array([[-1e8, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 0.5]])
-    assert ToppraTrajectory._validate_speed_profile(a, b, np.ones(3)).tolist() == [0, 1]
+    a = np.array([[-1e8, 0.0], [0.0, 2.0]])
+    b = np.array([[1e8, 0.0], [0.0, 0.0]])
+    inverse_cap = np.full(2, 0.5)
+    assert ToppraTrajectory._validate_speed_profile(
+        a, b, inverse_cap, np.ones(3)
+    ).tolist() == [0, 1]
 
 
 @pytest.mark.parametrize("clock", [1.0, 1e40, 1e-80])

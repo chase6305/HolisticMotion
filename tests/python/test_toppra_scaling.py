@@ -276,7 +276,7 @@ def test_unrepresentable_or_duplicate_chords_raise_validation_error(points, mess
         ToppraTrajectory(points, np.ones(dof), np.ones(dof))
 
 
-@pytest.mark.parametrize("velocity_limit", [1e155, 1e200, 1e300])
+@pytest.mark.parametrize("velocity_limit", [1e155, 1e200, 1e300, 1.6e308])
 @pytest.mark.parametrize("end_velocity", [0.0, 0.2])
 def test_loose_finite_velocity_caps_do_not_warn(velocity_limit, end_velocity):
     expected = ToppraTrajectory(
@@ -299,6 +299,38 @@ def test_loose_finite_velocity_caps_do_not_warn(velocity_limit, end_velocity):
         times = np.linspace(0.0, expected.duration, 129)
         for before, after in zip(expected.sample(times), actual.sample(times)):
             np.testing.assert_allclose(after, before, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_rounded_reciprocal_of_largest_float_is_nonbinding(count):
+    # With a unit speed scale, the inverse squared velocity cap is
+    # 2**-1024. Its reciprocal rounds to infinity.
+    waypoints = np.linspace(0.0, 1.0, count)[:, None]
+    with np.errstate(over="raise"):
+        profile = ToppraTrajectory(waypoints, [2.0**512], [1.0], grid_size=3).result
+    np.testing.assert_array_equal(profile.path_speeds, [0.0, 1.0, 0.0])
+
+
+@pytest.mark.parametrize("grid_size,start", [(2, 5e-309), (3, 0.0)])
+def test_unrepresentable_interval_or_total_duration_raises_validation(grid_size, start):
+    with (
+        np.errstate(over="raise"),
+        pytest.raises(ValueError, match="times must be.*finite"),
+    ):
+        ToppraTrajectory(
+            [[0.0], [1e308]],
+            [1.0],
+            [1.0],
+            start_path_velocity=start,
+            grid_size=grid_size,
+        )
+
+
+def test_unrepresentable_stationary_parameter_lies_outside_interval():
+    controls = np.array([[[1.0], [0.5], [1e-310]]])
+    with np.errstate(over="raise"):
+        caps = ToppraTrajectory._inverse_velocity_caps(controls)
+    np.testing.assert_array_equal(caps, [1.0])
 
 
 @pytest.mark.parametrize("spatial_scale", [1e100, 1e155, 1e200, 1e300])
@@ -371,3 +403,65 @@ def test_combined_space_and_time_units_normalize_geometry_to_limit_ratios(end_ve
                 rtol=1e-9,
                 atol=1e-10,
             )
+
+
+@pytest.mark.parametrize("boundary", ["start_path_velocity", "end_path_velocity"])
+@pytest.mark.parametrize("points", [[[0.0], [1.0]], [[0.0], [0.5], [1.0]]])
+def test_nonzero_boundary_cannot_silently_underflow_to_rest(points, boundary):
+    with (
+        np.errstate(all="raise"),
+        pytest.raises(ValueError, match="boundary path velocity is not representable"),
+    ):
+        ToppraTrajectory(points, [1.0], [2.0], **{boundary: 1e-200})
+
+
+@pytest.mark.parametrize("points", [[[0.0], [1.0]], [[0.0], [0.5], [1.0]]])
+def test_subnormal_squared_boundary_keeps_the_requested_speed(points):
+    speed = 1e-161
+    trajectory = ToppraTrajectory(
+        points,
+        [1.0],
+        [2.0],
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    np.testing.assert_array_equal(trajectory.result.path_speeds[[0, -1]], speed)
+    _, velocity, _ = trajectory.sample([0.0, trajectory.duration])
+    np.testing.assert_array_equal(velocity[:, 0], speed)
+
+
+def test_boundary_representability_is_checked_in_solver_units():
+    # The raw square underflows, but the normalized square is representable.
+    speed = 1e-200
+    trajectory = ToppraTrajectory(
+        [[0.0], [1.0]],
+        [1e-100],
+        [2e-200],
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    _, velocity, _ = trajectory.sample([0.0, trajectory.duration])
+    np.testing.assert_allclose(velocity, speed, atol=0.0, rtol=1e-14)
+
+    # Conversely the raw square may be normal and the normalized one zero.
+    with pytest.raises(ValueError, match="boundary path velocity is not representable"):
+        ToppraTrajectory([[0.0], [1.0]], [1e100], [2e200], end_path_velocity=1e-130)
+
+
+@pytest.mark.parametrize("clock,rate", [(1e-80, 0.012), (1e80, 0.5)])
+def test_scaled_boundary_speeds_survive_unit_conversion_exactly(clock, rate):
+    # Dividing by the solver speed unit and multiplying back changes one
+    # bit on this grid. The slope is one in physical units.
+    speed = rate * clock
+    trajectory = ToppraTrajectory(
+        [[0.0], [1.0]],
+        [clock],
+        [2.0 * clock**2],
+        grid_size=33,
+        start_path_velocity=speed,
+        end_path_velocity=speed,
+    )
+    np.testing.assert_array_equal(trajectory.result.path_speeds[[0, -1]], speed)
+    times = np.array([-1.0, 0.0, 1.0, 2.0]) * trajectory.duration
+    np.testing.assert_array_equal(trajectory.sample(times)[1], speed)
+    np.testing.assert_array_equal(trajectory.sample([trajectory.duration])[1], speed)
